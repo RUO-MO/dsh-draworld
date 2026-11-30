@@ -197,7 +197,21 @@ https://github.com/RUO-MO/dsh-draworld
 - **lockAlpha**：追加笔迹时按「落笔前的层内容」裁点（不用落笔后的 alpha，避免自举扩张）；空层锁定会直接拒绝。
 - **hue**：层级色相偏移 −180~180°，只作用于该层 buffer，不引入调整层。
 - **铺底给线稿让位**：渲染时 base 层的 alpha 会乘上 `(1 − line 层 alpha)`，所以 line 在 base 下面也露得出来；base 的内缩描边在有 line 时自动跳过。
-- **组**：组显隐/不透明度参与渲染；面板目前仍平铺显示层（组 UI 下一步）。
+- **组**：`groups[]` 的顺序就是 z 顺序（由底到面），`layers[]` 是唯一渲染顺序且**同组必须连续**。5 个骨架组（`ref/sketch/lineart/color/final`）永远存在、id 固定、不能删；在这之外可以随便建自定义组（`kind=custom`），压在最顶或插在任意组之后。
+- **组操作**（`action=group`）：
+
+  | groupOp | 做什么 |
+  |---|---|
+  | `list` | 列组，并带上每组里的层 |
+  | `add` | 新建自定义组（`name`、`after` 插在哪个组之后） |
+  | `set` | 改组属性（`visible / layerOpacity / name / locked / collapsed / color`） |
+  | `remove` | 删自定义组；组里有层时带 `force` 把层并到相邻组 |
+  | `move` | 组上移 `offset:1` / 下移 `offset:-1`，`layers[]` 同步重排 |
+  | `moveLayer` | 把层移进某组（`layer` + `groupId` + 可选 `index` 组内第几位） |
+
+- **组路径**：`layer="线稿/精线稿"`、`layer="色稿:铺光"` 都能直接定位到组内那一层；不存在的组内层会按路径建在该组里。
+- **组不透明度**：当前是**逐层乘**（组内每层 alpha × 组 opacity）。组内只有一层时与 PS 完全一致；多层时会比「整组合成后再乘」略淡——整组 buffer 合成留到下一版。
+- **面板**：组头 = 折叠 / 组显隐 / 名称·层数 / `⋯`（组不透明度滑杆、改名、上移、下移、删组）；层可以拖到组头上换组，也能拖到别的层上落到同一组；底部 `＋ 组` 新建自定义组。
 - **ready**：`action=doc` 每层带 `ready`（有笔迹或有图），模型能直接看出哪层已经有人/算法填过。
 
 **五步 paint → v3 层**：`base→固有色平铺(base)`、`block→一级暗部(shadow1·multiply)`、`blend→二级暗部(shadow2·multiply)`、`edge→精线稿(line·multiply)`、`accent→高光(highlight·screen)`。层序由 role 决定，不再依赖 append 顺序。
@@ -292,6 +306,8 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+
+**0.1.46**：图层组从「固定 5 个壳」升级成真组——`groups[]` 顺序即 z 序、自定义组可增删改序、层可跨组移动与组内重排，`layers[]` 保持「同组连续」不变式（迁移与重载都守住）；新增 `action=group`（list/add/set/remove/move/moveLayer）与 `/op` 的 `group.*` / `layer.move`；`layer()` 支持 `组/层`、`组:层` 路径；骨架组禁止删除，删自定义组时 `force` 把层并到相邻组；面板组头加 `⋯`（组不透明度、改名、上移、下移、删组）、层拖拽换组、底部 `＋ 组`；新增 `tools/group-test.mjs`。
 
 **0.1.45**：paint 补齐 14 层栈——01 构图草稿、02 透视空层、03 精线稿、04 线稿上色（clipTo line + lockAlpha）、05 闭塞线、06a–e 固有色五部件、07/08 两级暗部（tone map）、09 铺光、10 程序纹理、11 高光（clipTo base）、12 镭射反光（clipTo highlight）、13 氛围、14 调色层；`clipTo` 支持 `role:` 并集；面板加组折叠/组显隐、blend/lockAlpha/hue/clipTo/grade 控件与「自检」；新增 `action=check` 与 `/canvas-api/check`。
 

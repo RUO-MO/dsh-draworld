@@ -92,6 +92,77 @@ const LEGACY_ROLE = {
   "点睛": "highlight", "高光": "highlight",
   "笔触": "base", "绘画": "base",
 };
+const GROUP_TINT = "#8aa0b8";
+
+/** 5 个语义组是图层栈的骨架：永远存在、id 固定、顺序即 GROUP_ORDER。 */
+function defaultGroups() {
+  return GROUP_ORDER.map((kind) => ({
+    id: `g_${kind}`,
+    name: GROUP_LABELS[kind],
+    kind,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    collapsed: false,
+    color: GROUP_TINT,
+  }));
+}
+
+/**
+ * 组唯一化 + 补齐 5 个骨架组；自定义组（kind=custom）保留在原位置。
+ * 同一 kind 出现多次时，第一个当骨架，其余降级成自定义组——不丢用户数据。
+ */
+function normalizeGroups(raw) {
+  const list = [];
+  const seen = new Set();
+  const take = (input, forceKind) => {
+    if (!input || typeof input !== "object") return;
+    const kind = forceKind || (GROUP_ORDER.includes(input.kind) ? input.kind : "custom");
+    let id = String(input.id || "").trim();
+    if (!id || seen.has(id)) id = `g_${kind === "custom" ? "c" : kind}${list.length}${Math.random().toString(36).slice(2, 4)}`;
+    seen.add(id);
+    const label = kind === "custom" ? "图层组" : GROUP_LABELS[kind];
+    list.push({
+      id,
+      name: String(input.name || label).trim().slice(0, 30) || label,
+      kind,
+      visible: input.visible !== false,
+      locked: input.locked === true,
+      opacity: clamp01(input.opacity),
+      collapsed: input.collapsed === true,
+      color: typeof input.color === "string" ? input.color : GROUP_TINT,
+    });
+  };
+  (Array.isArray(raw) ? raw : []).forEach((g) => {
+    if (g && GROUP_ORDER.includes(g.kind) && list.some((x) => x.kind === g.kind)) take(g, "custom");
+    else take(g);
+  });
+  for (const kind of GROUP_ORDER) {
+    if (list.some((g) => g.kind === kind)) continue;
+    const prev = GROUP_ORDER[GROUP_ORDER.indexOf(kind) - 1];
+    const at = prev ? list.findIndex((g) => g.kind === prev) : -1;
+    const def = defaultGroups().find((g) => g.kind === kind);
+    let id = def.id;
+    let n = 2;
+    while (seen.has(id)) {
+      id = `${def.id}_${n}`;
+      n += 1;
+    }
+    seen.add(id);
+    list.splice(at + 1, 0, { ...def, id });
+  }
+  return list;
+}
+
+/** layers[] 是唯一 z 顺序，且同组必须连续；按组顺序稳定重排，组内相对顺序不动。 */
+function orderLayers(layers, groups) {
+  const order = new Map((groups || []).map((g, i) => [g.id, i]));
+  return layers
+    .map((layer, i) => ({ layer, i, g: order.has(layer.groupId) ? order.get(layer.groupId) : -1 }))
+    .sort((a, b) => (a.g - b.g) || (a.i - b.i))
+    .map((x) => x.layer);
+}
+
 const roleOfName = (name) => LEGACY_ROLE[String(name || "").trim()] || null;
 const groupOfRole = (role) => ROLE_GROUP[role] || "color";
 const roleIndex = (role) => {
@@ -206,21 +277,8 @@ function migrateDoc(parsed = {}) {
     : DEFAULT_DOC.background;
 
   let counter = 0;
-  const rawGroups = Array.isArray(parsed.groups) ? parsed.groups : [];
-  const groups = GROUP_ORDER.map((kind) => {
-    const id = `g_${kind}`;
-    const found = rawGroups.find((g) => g && (g.id === id || g.kind === kind));
-    return {
-      id,
-      name: String((found && found.name) || GROUP_LABELS[kind]),
-      kind,
-      visible: !found || found.visible !== false,
-      locked: Boolean(found && found.locked === true),
-      opacity: found ? clamp01(found.opacity) : 1,
-      collapsed: Boolean(found && found.collapsed === true),
-      color: found && typeof found.color === "string" ? found.color : "#8aa0b8",
-    };
-  });
+  const groups = normalizeGroups(parsed.groups);
+  const groupIds = new Set(groups.map((g) => g.id));
   const normalizeLayer = (layer, index) => {
     const strokes = Array.isArray(layer.strokes) ? layer.strokes : [];
     for (const s of strokes) {
@@ -237,9 +295,10 @@ function migrateDoc(parsed = {}) {
     const role = ROLES.includes(layer.role)
       ? layer.role
       : (hasImage ? "ref" : (namedRole || "base"));
-    const groupId = groups.some((g) => g.id === layer.groupId)
-      ? layer.groupId
-      : `g_${groupOfRole(role)}`;
+    const wantGroup = String(layer.groupId || "").trim();
+    const groupId = groupIds.has(wantGroup)
+      ? wantGroup
+      : (groups.find((g) => g.kind === wantGroup || g.name === wantGroup) || {}).id || `g_${groupOfRole(role)}`;
     // 旧文档的 paint 层按名字映射 role 时，normal 换成该 role 的默认混合模式
     const blend = BLEND_MODES.includes(layer.blend) && !(namedRole && layer.blend === "normal" && !ROLES.includes(layer.role))
       ? layer.blend
@@ -282,10 +341,11 @@ function migrateDoc(parsed = {}) {
   const rawLayers = Array.isArray(parsed.layers) && parsed.layers.length > 0
     ? parsed.layers
     : [{ id: "l1", name: DEFAULT_LAYER_NAME, strokes: Array.isArray(parsed.strokes) ? parsed.strokes : [] }];
-  // 按 GROUP_ORDER → ROLE_ORDER 归位；旧文档靠层名映射 role
-  const layers = rawLayers
-    .map(normalizeLayer)
-    .sort((a, b) => roleIndex(a.role) - roleIndex(b.role));
+  // v3 已存组内顺序：尊重它，只按组切块；老文档：先按 role 归位一次再切块
+  const normalized = rawLayers.map(normalizeLayer);
+  const layers = parsed.version >= 3 && Array.isArray(parsed.groups) && parsed.groups.length
+    ? orderLayers(normalized, groups)
+    : orderLayers(normalized.sort((a, b) => roleIndex(a.role) - roleIndex(b.role)), groups);
   if (layers.length === 0) layers.push(normalizeLayer({ id: "l1", name: DEFAULT_LAYER_NAME }, 0));
 
   const redo = Array.isArray(parsed.redo)
@@ -573,32 +633,63 @@ class Document {
     this.save();
   }
 
-  /** 按 id 或名字找一层。 */
+  /** 按 id、名字、或「组/层」路径找一层（组可用 id、kind 或名字）。 */
   layer(idOrName) {
     const key = String(idOrName || "").trim();
     if (!key) return null;
-    return this.doc.layers.find((l) => l.id === key) || this.doc.layers.find((l) => l.name === key) || null;
+    const exact = this.doc.layers.find((l) => l.id === key) || this.doc.layers.find((l) => l.name === key);
+    if (exact) return exact;
+    for (const sep of ["/", ":"]) {
+      const at = key.lastIndexOf(sep);
+      if (at <= 0) continue;
+      const group = this.group(key.slice(0, at).trim());
+      if (!group) continue;
+      const name = key.slice(at + 1).trim();
+      const hit = this.doc.layers.find((l) => l.groupId === group.id && l.name === name);
+      if (hit) return hit;
+    }
+    return null;
   }
 
   active() {
     return this.layer(this.doc.activeLayer) || this.doc.layers[this.doc.layers.length - 1];
   }
 
-  /** 取一层；不给或没有就建同名层（模型按名字落笔时用）。 */
+  /** 取一层；不给或没有就建同名层（模型按名字落笔时用）。支持「组/层」直接建进该组。 */
   ensureLayer(idOrName) {
     const key = String(idOrName || "").trim();
     if (!key) return this.active();
     const found = this.layer(key);
     if (found) return found;
+    let group = null;
+    let layerName = key;
+    for (const sep of ["/", ":"]) {
+      const at = key.lastIndexOf(sep);
+      if (at <= 0) continue;
+      const g = this.group(key.slice(0, at).trim());
+      if (g) {
+        group = g;
+        layerName = key.slice(at + 1).trim() || "图层";
+        break;
+      }
+    }
+    const role = roleOfName(layerName) || "base";
+    const groupId = group ? group.id : `g_${groupOfRole(role)}`;
     const layer = {
       id: `l${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`,
-      name: key.slice(0, 40),
+      name: layerName.slice(0, 40),
+      role,
+      groupId,
       visible: true,
       opacity: 1,
-      blend: "normal",
+      blend: blendOfRole(role),
+      clipTo: null,
+      lockAlpha: false,
+      hue: 0,
+      locked: false,
       strokes: [],
     };
-    this.doc.layers.push(layer);
+    this.insertOrdered(layer);
     this.doc.activeLayer = layer.id;
     return layer;
   }
@@ -697,18 +788,170 @@ class Document {
     };
   }
 
-  /** 按 GROUP_ORDER → ROLE_ORDER 找插入位置，保证新层落在它该在的 z 高度。 */
+  /** 插到目标组的连续块里：组内按 role 高度找位置，组块本身不能被打散。 */
   insertOrdered(layer) {
-    const idx = this.doc.layers.findIndex((l) => roleIndex(l.role) > roleIndex(layer.role));
-    if (idx < 0) this.doc.layers.push(layer);
-    else this.doc.layers.splice(idx, 0, layer);
+    const layers = this.doc.layers;
+    const groups = this.doc.groups || [];
+    const want = layer.groupId;
+    const gAt = groups.findIndex((g) => g.id === want);
+    let start = layers.findIndex((l) => l.groupId === want);
+    if (start < 0) {
+      // 这一组还没有层：插在该组顺序对应的块起点（保持组块连续）
+      if (gAt < 0) {
+        layers.push(layer);
+        return;
+      }
+      const next = layers.findIndex((l) => {
+        const gi = groups.findIndex((g) => g.id === l.groupId);
+        return gi > gAt;
+      });
+      if (next < 0) layers.push(layer);
+      else layers.splice(next, 0, layer);
+      return;
+    }
+    let end = start;
+    while (end < layers.length && layers[end].groupId === want) end += 1;
+    for (let i = start; i < end; i += 1) {
+      if (roleIndex(layers[i].role) > roleIndex(layer.role)) {
+        layers.splice(i, 0, layer);
+        return;
+      }
+    }
+    layers.splice(end, 0, layer);
+  }
+
+  /** 组既能用 id、kind、名字找。 */
+  group(ref) {
+    const key = String(ref || "").trim();
+    if (!key) return null;
+    const list = this.doc.groups || [];
+    return list.find((g) => g.id === key) || list.find((g) => g.kind === key) || list.find((g) => g.name === key) || null;
+  }
+
+  addGroup(input = {}) {
+    const groups = this.doc.groups || (this.doc.groups = []);
+    const list = groups;
+    const layerList = this.doc.layers || [];
+    const kind = GROUP_ORDER.includes(input.kind) ? input.kind : "custom";
+    if (kind !== "custom" && list.some((g) => g.kind === kind)) throw new Error(`已经有 ${GROUP_LABELS[kind]} 组了`);
+    let id = String(input.id || "").trim();
+    if (!id || list.some((g) => g.id === id)) id = `g_c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 4)}`;
+    const group = {
+      id,
+      name: String(input.name || (kind === "custom" ? "图层组" : GROUP_LABELS[kind])).trim().slice(0, 30) || "图层组",
+      kind,
+      visible: input.visible !== false,
+      locked: input.locked === true,
+      opacity: input.opacity === undefined ? 1 : clamp01(input.opacity),
+      collapsed: input.collapsed === true,
+      color: typeof input.color === "string" ? input.color : GROUP_TINT,
+    };
+    // 位置：after 指定的组之后；默认压最顶（即 layers 的最上面）
+    const afterRef = input.after !== undefined ? input.after : input.afterId;
+    const after = afterRef !== undefined ? this.group(afterRef) : null;
+    if (after) list.splice(list.indexOf(after) + 1, 0, group);
+    else list.push(group);
+    // layers 里也要留出这个组的空块：按组顺序重排即可（该组暂无层，天然为空）
+    this.doc.layers = orderLayers(layerList, list);
+    this.bump();
+    return group;
+  }
+
+  updateGroup(ref, patch = {}) {
+    const group = this.group(ref);
+    if (!group) throw new Error(`没有这个组：${ref}`);
+    if (typeof patch.name === "string" && patch.name.trim()) group.name = patch.name.trim().slice(0, 30);
+    if (patch.visible !== undefined) group.visible = patch.visible !== false;
+    if (patch.locked !== undefined) group.locked = patch.locked === true;
+    if (patch.opacity !== undefined) group.opacity = clamp01(patch.opacity);
+    if (patch.collapsed !== undefined) group.collapsed = patch.collapsed === true;
+    if (typeof patch.color === "string") group.color = patch.color;
+    this.bump();
+    return group;
+  }
+
+  /** 组上移/下移一格（layers 同步重排，保证组块顺序跟 groups[] 一致）。 */
+  moveGroup(ref, offset) {
+    const groups = this.doc.groups || [];
+    const group = this.group(ref);
+    if (!group) throw new Error(`没有这个组：${ref}`);
+    const from = groups.indexOf(group);
+    const to = Math.max(0, Math.min(groups.length - 1, from + (Number(offset) || 0)));
+    if (to !== from) {
+      groups.splice(from, 1);
+      groups.splice(to, 0, group);
+      this.doc.layers = orderLayers(this.doc.layers, groups);
+      this.bump();
+    }
+    return { group, index: to };
+  }
+
+  /** 删组：默认只删空组；force=true 时组内层挪到相邻组，再删。 */
+  removeGroup(ref, opts = {}) {
+    const groups = this.doc.groups || [];
+    const group = this.group(ref);
+    if (!group) throw new Error(`没有这个组：${ref}`);
+    if (group.kind !== "custom" && !opts.force) throw new Error(`「${group.name}」是图层栈骨架组，不能删`);
+    if (groups.length <= 1) throw new Error("至少留一组");
+    const inside = this.doc.layers.filter((l) => l.groupId === group.id);
+    if (inside.length && !opts.force) throw new Error(`「${group.name}」里还有 ${inside.length} 层：先用 force 把层并到相邻组`);
+    if (inside.length) {
+      const at = groups.indexOf(group);
+      const fallback = groups[at - 1] || groups[at + 1];
+      if (!fallback) throw new Error("没有相邻组可以接收这些层");
+      for (const layer of inside) layer.groupId = fallback.id;
+    }
+    groups.splice(groups.indexOf(group), 1);
+    this.doc.layers = orderLayers(this.doc.layers, groups);
+    this.bump();
+    return { id: group.id, moved: inside.length };
+  }
+
+  /** 层跨组移动：落到目标组块内（index 指定组内位置，缺省按 role 找位置）。 */
+  moveLayerToGroup(layerRef, groupRef, index) {
+    const layer = this.layer(layerRef);
+    if (!layer) throw new Error(`没有这一层：${layerRef}`);
+    const group = this.group(groupRef);
+    if (!group) throw new Error(`没有这个组：${groupRef}`);
+    this.doc.layers = this.doc.layers.filter((l) => l !== layer);
+    layer.groupId = group.id;
+    const start = this.doc.layers.findIndex((l) => l.groupId === group.id);
+    if (start < 0) {
+      // 这一组还是空的：按组序落位，别甩到数组末尾
+      this.insertOrdered(layer);
+    } else {
+      let end = start;
+      while (end < this.doc.layers.length && this.doc.layers[end].groupId === group.id) end += 1;
+      const want = Number(index);
+      const at = Number.isFinite(want) ? Math.max(start, Math.min(end, start + Math.round(want))) : end;
+      this.doc.layers.splice(at, 0, layer);
+    }
+    this.bump();
+    return layer;
+  }
+
+  /** 层在当前组内上移/下移（不跨组）。 */
+  moveLayer(ref, offset) {
+    const layer = this.layer(ref);
+    if (!layer) throw new Error(`没有这一层：${ref}`);
+    const layers = this.doc.layers;
+    const start = layers.findIndex((l) => l.groupId === layer.groupId);
+    let end = start;
+    while (end < layers.length && layers[end].groupId === layer.groupId) end += 1;
+    const from = layers.indexOf(layer);
+    const to = Math.max(start, Math.min(end - 1, from + (Number(offset) || 0)));
+    if (to !== from) {
+      layers.splice(from, 1);
+      layers.splice(to, 0, layer);
+      this.bump();
+    }
+    return { layer, index: to - start };
   }
 
   addLayer(name, opts = {}) {
     const role = ROLES.includes(opts.role) ? opts.role : (roleOfName(name) || "base");
-    const groupId = (this.doc.groups || []).some((g) => g.id === opts.groupId)
-      ? opts.groupId
-      : `g_${groupOfRole(role)}`;
+    const named = this.group(opts.groupId);
+    const groupId = named ? named.id : `g_${groupOfRole(role)}`;
     const blend = BLEND_MODES.includes(opts.blend) ? opts.blend : blendOfRole(role);
     const hueNum = Number(opts.hue);
     const layer = {
@@ -727,6 +970,16 @@ class Document {
       strokes: [],
     };
     this.insertOrdered(layer);
+    // index 给的是组内第几位（0=组内最底），把默认的 role 落位覆盖掉
+    if (opts.index !== undefined && opts.index !== null && Number.isFinite(Number(opts.index))) {
+      const layers = this.doc.layers;
+      const start = layers.findIndex((l) => l.groupId === layer.groupId);
+      let end = start;
+      while (end < layers.length && layers[end].groupId === layer.groupId) end += 1;
+      layers.splice(layers.indexOf(layer), 1);
+      const at = Math.max(start, Math.min(end - 1, start + Math.max(0, Math.round(Number(opts.index)))));
+      layers.splice(at, 0, layer);
+    }
     this.doc.activeLayer = layer.id;
     this.bump();
     return layer;
@@ -742,12 +995,20 @@ class Document {
     if (patch.locked !== undefined) layer.locked = patch.locked === true;
     if (patch.role !== undefined && ROLES.includes(patch.role)) {
       layer.role = patch.role;
-      layer.groupId = `g_${groupOfRole(patch.role)}`;
-      // reorder after role change
+      // 骨架组跟着 role 走；自定义组是用户自己归的类，不被 role 顶掉
+      const current = this.group(layer.groupId);
+      if (!current || current.kind !== "custom") layer.groupId = `g_${groupOfRole(patch.role)}`;
       this.doc.layers = this.doc.layers.filter((l) => l !== layer);
       this.insertOrdered(layer);
     }
-    if (patch.groupId !== undefined && (this.doc.groups || []).some((g) => g.id === patch.groupId)) layer.groupId = patch.groupId;
+    if (patch.groupId !== undefined) {
+      const target = this.group(patch.groupId);
+      if (target && target.id !== layer.groupId) {
+        this.doc.layers = this.doc.layers.filter((l) => l !== layer);
+        layer.groupId = target.id;
+        this.insertOrdered(layer);
+      }
+    }
     if (patch.clipTo !== undefined) layer.clipTo = typeof patch.clipTo === "string" && patch.clipTo ? patch.clipTo : null;
     if (patch.lockAlpha !== undefined) layer.lockAlpha = patch.lockAlpha === true;
     if (patch.grade !== undefined && patch.grade && typeof patch.grade === "object") layer.grade = patch.grade;
@@ -2266,14 +2527,24 @@ export function apply(ctx, config = {}) {
               } else if (body.op === "layer.set") {
                 result = docs.updateLayer(body.id, body.patch || body);
               } else if (body.op === "layer.group") {
-                const group = (docs.doc.groups || []).find((g) => g.id === body.groupId || g.kind === body.groupId);
-                if (!group) throw new Error(`没有这个组：${body.groupId}`);
-                if (body.visible !== undefined) group.visible = body.visible !== false;
-                if (body.opacity !== undefined) group.opacity = clamp01(body.opacity);
-                if (typeof body.name === "string" && body.name.trim()) group.name = body.name.trim().slice(0, 40);
-                if (body.collapsed !== undefined) group.collapsed = body.collapsed === true;
-                docs.bump();
-                result = group;
+                result = docs.updateGroup(body.groupId || body.id, {
+                  visible: body.visible,
+                  opacity: body.opacity,
+                  name: body.name,
+                  collapsed: body.collapsed,
+                  locked: body.locked,
+                  color: body.color,
+                });
+              } else if (body.op === "group.add") {
+                result = docs.addGroup(body);
+              } else if (body.op === "group.remove") {
+                result = docs.removeGroup(body.groupId || body.id, { force: body.force === true });
+              } else if (body.op === "group.move") {
+                result = docs.moveGroup(body.groupId || body.id, body.offset === undefined ? 1 : body.offset);
+              } else if (body.op === "group.moveLayer") {
+                result = docs.moveLayerToGroup(body.layer || body.layerId, body.groupId, body.index);
+              } else if (body.op === "layer.move") {
+                result = docs.moveLayer(body.layer || body.id, body.offset);
               } else if (body.op === "layer.remove") {
                 result = docs.removeLayer(body.id);
               } else {
@@ -2463,8 +2734,8 @@ export function apply(ctx, config = {}) {
       properties: {
         action: {
           type: "string",
-          enum: ["doc", "check", "copy", "posterize", "fix", "fill", "draw", "view", "ref", "trace", "pick", "compare", "palette", "select", "snapshot", "restore", "undo", "redo", "clear", "layer", "import", "canvas", "export", "new"],
-          description: "要执行的动作。new 是另起一幅（可先保存当前、也可用图片建画布）。",
+          enum: ["doc", "check", "copy", "posterize", "fix", "fill", "draw", "view", "ref", "trace", "pick", "compare", "palette", "select", "snapshot", "restore", "undo", "redo", "clear", "layer", "group", "import", "canvas", "export", "new"],
+          description: "要执行的动作。new 是另起一幅（可先保存当前、也可用图片建画布）；group 管图层组（建组/删组/改组/移层）。",
         },
         points: {
           type: "array",
@@ -2538,6 +2809,31 @@ export function apply(ctx, config = {}) {
         hue: { type: "number", description: "layer.set：该层色相偏移 -180~180 度，只影响这一层。" },
         grade: { type: "object", additionalProperties: true, description: "layer.set（role=grade）：调色参数 {brightness -1..1, contrast 0..3, saturation 0..3, hue -180..180}。" },
         collapsed: { type: "boolean", description: "layer group：组是否折叠显示。" },
+        groupOp: {
+          type: "string",
+          enum: ["list", "add", "set", "remove", "move", "moveLayer"],
+          description: "group: list 列组（默认）；add 新建组；set 改组属性；remove 删组；move 组上移/下移；moveLayer 把层移进组（配 layer + groupId + index）。",
+        },
+        kind: {
+          type: "string",
+          description: "group.add：组类型 ref/sketch/lineart/color/final 之一，留空就是自定义组。",
+        },
+        index: {
+          type: "number",
+          description: "group.moveLayer / layer.add：组内第几位，0 是组内最底。",
+        },
+        offset: {
+          type: "number",
+          description: "group.move：+1 上移（更靠面）、-1 下移（更靠底）。",
+        },
+        force: {
+          type: "boolean",
+          description: "group.remove：组里还有层时，先把层并到相邻组再删。",
+        },
+        after: {
+          type: "string",
+          description: "group.add：插到这个组之后；不填就压最顶。",
+        },
         path: {
           type: "string",
           description: "import: 本机图片的绝对路径（PNG/JPEG/WebP/GIF）。",
@@ -2783,8 +3079,9 @@ export function apply(ctx, config = {}) {
                 hue: args.hue,
                 opacity: args.layerOpacity,
                 locked: args.locked,
+                index: args.index,
               });
-              return { ok: true, revision: docs.revision, layer: { id: layer.id, name: layer.name, role: layer.role, blend: layer.blend }, layers: docs.summary().layers };
+              return { ok: true, revision: docs.revision, layer: { id: layer.id, name: layer.name, role: layer.role, groupId: layer.groupId, blend: layer.blend }, layers: docs.summary().layers };
             }
             if (op === "select") {
               const layer = docs.layer(target);
@@ -2827,20 +3124,80 @@ export function apply(ctx, config = {}) {
             }
             if (op === "group") {
               const want = args.groupId || args.id || args.layer;
-              const group = (docs.doc.groups || []).find((g) => g.id === want || g.kind === want);
-              if (!group) throw new Error(`没有这个组：${want}`);
-              if (args.visible !== undefined) group.visible = args.visible !== false;
-              if (args.layerOpacity !== undefined) group.opacity = clamp01(args.layerOpacity);
-              if (typeof args.name === "string" && args.name.trim()) group.name = args.name.trim().slice(0, 40);
-              if (args.collapsed !== undefined) group.collapsed = args.collapsed === true;
-              docs.bump();
-              return { ok: true, revision: docs.revision, groups: docs.summary().groups, layers: docs.summary().layers };
+              const group = docs.updateGroup(want, {
+                visible: args.visible,
+                opacity: args.layerOpacity,
+                name: args.name,
+                collapsed: args.collapsed,
+                locked: args.locked,
+              });
+              return { ok: true, revision: docs.revision, group, groups: docs.summary().groups, layers: docs.summary().layers };
             }
             if (op === "remove") {
               const removed = docs.removeLayer(target);
               return { ok: true, revision: docs.revision, removed, layers: docs.summary().layers };
             }
             throw new Error(`未知 layerOp: ${op}`);
+          }
+          case "group": {
+            const op = args.groupOp || "list";
+            if (op === "list") {
+              return {
+                ok: true,
+                revision: docs.revision,
+                groups: docs.summary().groups.map((g) => ({
+                  ...g,
+                  layers: docs.doc.layers.filter((l) => l.groupId === g.id).map((l) => ({ id: l.id, name: l.name, role: l.role })),
+                })),
+                layers: docs.summary().layers,
+              };
+            }
+            if (op === "add") {
+              const group = docs.addGroup({
+                name: args.name,
+                kind: args.kind,
+                color: args.color,
+                after: args.after !== undefined ? args.after : args.groupId,
+                opacity: args.opacity !== undefined ? args.opacity : args.layerOpacity,
+                visible: args.visible,
+                locked: args.locked,
+              });
+              return { ok: true, revision: docs.revision, group, groups: docs.summary().groups };
+            }
+            if (op === "set") {
+              const group = docs.updateGroup(args.groupId || args.id || args.name, {
+                name: args.name,
+                visible: args.visible,
+                opacity: args.opacity !== undefined ? args.opacity : args.layerOpacity,
+                locked: args.locked,
+                collapsed: args.collapsed,
+                color: args.color,
+              });
+              return { ok: true, revision: docs.revision, group, groups: docs.summary().groups };
+            }
+            if (op === "remove") {
+              const removed = docs.removeGroup(args.groupId || args.id || args.name, { force: args.force === true });
+              return { ok: true, revision: docs.revision, ...removed, groups: docs.summary().groups, layers: docs.summary().layers };
+            }
+            if (op === "move") {
+              const moved = docs.moveGroup(args.groupId || args.id || args.name, args.offset === undefined ? 1 : args.offset);
+              return { ok: true, revision: docs.revision, ...moved, groups: docs.summary().groups, layers: docs.summary().layers };
+            }
+            if (op === "moveLayer") {
+              const moved = docs.moveLayerToGroup(
+                args.layer !== undefined ? args.layer : args.id,
+                args.groupId || args.name,
+                args.index,
+              );
+              return {
+                ok: true,
+                revision: docs.revision,
+                layer: { id: moved.id, name: moved.name, groupId: moved.groupId },
+                groups: docs.summary().groups,
+                layers: docs.summary().layers,
+              };
+            }
+            throw new Error(`未知 groupOp: ${op}`);
           }
           case "import": {
             let buffer = null;

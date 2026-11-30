@@ -2656,6 +2656,8 @@ window.__ModuleLoader__.load({
       const [staleHost, setStaleHost] = React.useState(false);
       const [layerDock, setLayerDock] = React.useState(true);
       const [collapsedGroups, setCollapsedGroups] = React.useState({});
+      // 组菜单：展开哪一组，就显示它那一行的设置（改名 / 组不透明度 / 上下移 / 删除）
+      const [openGroup, setOpenGroup] = React.useState(null);
       const [checkReport, setCheckReport] = React.useState(null);
       // 图层不透明度拖动时先用本地值显示，等宿主回包（700ms 轮询）再对齐，不然滑块会跳
       const [optOpacity, setOptOpacity] = React.useState(null);
@@ -3650,6 +3652,19 @@ window.__ModuleLoader__.load({
                   const isActive = l.id === meta.activeLayer;
                   return h('div', {
                     key: l.id,
+                    draggable: true,
+                    onDragStart: (e) => {
+                      e.dataTransfer.setData('text/layer', l.id);
+                      e.dataTransfer.effectAllowed = 'move';
+                    },
+                    // 拖到另一层上 = 落到它所在的组（组内按 role 归位）
+                    onDragOver: (e) => e.preventDefault(),
+                    onDrop: (e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const id = e.dataTransfer.getData('text/layer');
+                      if (id && id !== l.id) onOp('group.moveLayer', { layer: id, groupId: l.groupId });
+                    },
                     onClick: () => onOp('layer.set', { id: l.id, patch: { active: true } }),
                     style: {
                       display: 'flex',
@@ -3694,26 +3709,89 @@ window.__ModuleLoader__.load({
                 for (const g of groupDefs) {
                   const items = byGroup.get(g.id) || [];
                   const collapsed = collapsedGroups[g.id] || g.collapsed;
+                  const isOpen = openGroup === g.id;
+                  const gBtn = { border: 'none', background: 'transparent', cursor: 'pointer', padding: '0 1px', fontSize: 11, color: 'inherit' };
                   rows.push(h('div', {
                     key: `g-${g.id}`,
-                    style: { display: 'flex', alignItems: 'center', gap: 5, padding: '3px 4px', fontSize: 10.5, fontWeight: 700, color: 'var(--dsw-alias-label-tertiary, inherit)', borderTop: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.15))', marginTop: 2 },
+                    style: { display: 'flex', alignItems: 'center', gap: 4, padding: '3px 4px', fontSize: 10.5, fontWeight: 700, color: 'var(--dsw-alias-label-tertiary, inherit)', borderTop: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.15))', marginTop: 2 },
+                    // 层拖到组头 = 移进这一组
+                    onDragOver: (e) => { e.preventDefault(); },
+                    onDrop: (e) => {
+                      e.preventDefault();
+                      const id = e.dataTransfer.getData('text/layer');
+                      if (id) onOp('group.moveLayer', { layer: id, groupId: g.id });
+                    },
                   },
-                    h('button', {
-                      type: 'button',
-                      style: { border: 'none', background: 'transparent', cursor: 'pointer', padding: 0, fontSize: 11, color: 'inherit' },
-                      onClick: () => setCollapsedGroups((prev) => ({ ...prev, [g.id]: !collapsed })),
-                    }, collapsed ? '▸' : '▾'),
+                    h('button', { type: 'button', style: gBtn, onClick: () => setCollapsedGroups((prev) => ({ ...prev, [g.id]: !collapsed })) }, collapsed ? '▸' : '▾'),
                     h('button', {
                       type: 'button',
                       title: t('layerVisibility'),
-                      style: { border: 'none', background: 'transparent', cursor: 'pointer', padding: 0, fontSize: 11, color: 'inherit' },
+                      style: gBtn,
                       onClick: (e) => {
                         e.stopPropagation();
                         onOp('layer.group', { groupId: g.id, visible: !g.visible });
                       },
                     }, g.visible ? '◉' : '○'),
-                    h('span', { style: { flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `${g.name} · ${items.length}`),
+                    h('span', {
+                      style: { flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', opacity: g.opacity < 1 ? 0.7 : 1 },
+                    }, `${g.name} · ${items.length}${g.opacity < 1 ? ` · ${Math.round(g.opacity * 100)}%` : ''}`),
+                    h('button', {
+                      type: 'button',
+                      style: gBtn,
+                      title: '组设置',
+                      onClick: (e) => {
+                        e.stopPropagation();
+                        setOpenGroup(isOpen ? null : g.id);
+                      },
+                    }, '⋯'),
                   ));
+                  if (isOpen) {
+                    rows.push(h('div', {
+                      key: `gs-${g.id}`,
+                      style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '4px 4px 6px 16px', background: 'var(--dsw-alias-bg-layer-3, rgba(127,127,127,0.06))', borderRadius: 6, marginBottom: 2 },
+                    },
+                      h('div', { style: { display: 'flex', alignItems: 'center', gap: 5, fontSize: 10 } },
+                        h('span', { style: { color: 'var(--dsw-alias-label-tertiary, inherit)' } }, '组'),
+                        h('input', {
+                          type: 'range',
+                          min: 0,
+                          max: 1,
+                          step: 0.05,
+                          value: g.opacity,
+                          onChange: (e) => onOp('layer.group', { groupId: g.id, opacity: Number(e.target.value) }),
+                          style: { flex: '1 1 auto', minWidth: 0, accentColor: 'var(--dsw-alias-brand-primary, #4c8bf5)', height: 12 },
+                        }),
+                        h('span', { style: { minWidth: 28, textAlign: 'right', fontVariantNumeric: 'tabular-nums' } }, `${Math.round(g.opacity * 100)}%`),
+                      ),
+                      h('div', { style: { display: 'flex', gap: 4 } },
+                        h('button', {
+                          type: 'button',
+                          style: { ...pill, flex: '1 1 auto', padding: '2px 6px', fontSize: 10 },
+                          onClick: () => {
+                            const name = window.prompt('组名', g.name);
+                            if (name && name.trim()) onOp('layer.group', { groupId: g.id, name: name.trim() });
+                          },
+                        }, '改名'),
+                        h('button', {
+                          type: 'button',
+                          style: { ...pill, flex: '1 1 auto', padding: '2px 6px', fontSize: 10 },
+                          onClick: () => onOp('group.move', { groupId: g.id, offset: 1 }),
+                        }, '上移'),
+                        h('button', {
+                          type: 'button',
+                          style: { ...pill, flex: '1 1 auto', padding: '2px 6px', fontSize: 10 },
+                          onClick: () => onOp('group.move', { groupId: g.id, offset: -1 }),
+                        }, '下移'),
+                        h('button', {
+                          type: 'button',
+                          title: g.kind === 'custom' ? '删组（层并到相邻组）' : '骨架组不能删',
+                          disabled: g.kind !== 'custom',
+                          style: { ...pill, flex: '0 0 auto', padding: '2px 6px', fontSize: 10, opacity: g.kind !== 'custom' ? 0.4 : 1 },
+                          onClick: () => onOp('group.remove', { groupId: g.id, force: true }),
+                        }, '删组'),
+                      ),
+                    ));
+                  }
                   if (!collapsed) rows.push(...items.slice().reverse().map(layerRow));
                 }
                 const rest = meta.layers.filter((l) => !groupIds.has(l.groupId || 'g_color')).slice().reverse();
@@ -3844,6 +3922,15 @@ window.__ModuleLoader__.load({
                     style: { ...pill, flex: '1 1 auto', padding: '4px 8px' },
                     onClick: () => onOp('layer.add', { name: null }),
                   }, `＋ ${t('layerAdd')}`),
+                  h('button', {
+                    type: 'button',
+                    title: '新建一个自定义图层组',
+                    style: { ...pill, padding: '4px 8px' },
+                    onClick: () => {
+                      const name = window.prompt('新组名', '图层组');
+                      if (name && name.trim()) onOp('group.add', { name: name.trim() });
+                    },
+                  }, '＋ 组'),
                   meta.layers.length > 1
                     ? h('button', {
                       type: 'button',
