@@ -387,7 +387,18 @@ function migrateDoc(parsed = {}) {
   };
 }
 
-const PROTOCOL = `你可以用 \`paint_canvas\` 在界面里的一块真画布上作画，用户也能在同一块画布上画。
+const PROTOCOL = `**要复刻一张图，第一条命令就用它，不要自己拼 copy / trace / compare / fix：**
+
+\`paint_canvas action=replicate path="D:\\ref\\xxx.png"\`
+
+它一次做完：按图建画布 → 把参考图压成最底图片层 → 判型（白底线稿→lineart、平涂→flat、其余→paint 14 层栈）→ 跑对应管线 → 关层自检 → 出 diff 覆盖率，返回 \`style / detect / layers / metrics / check / next\`。
+要改精度只动两个数：\`paintStep\`（笔距，默认 10，越小越密）、\`maxStrokes\`（总笔数，默认 4000，paint 才生效）。
+\`style=paint|flat|lineart\` 可强制不走判型；\`autoFix=true\` 让线稿/平涂自动补漏；\`autoCheck=false\` 跳过自检省时间。
+只有它跑完还觉得不够，才用下面的手工手段（view / ref / pick / trace / fill / compare / snapshot）。
+
+---
+
+你可以用 \`paint_canvas\` 在界面里的一块真画布上作画，用户也能在同一块画布上画。
 
 画布是**数据**而不是像素截图：文档由**图层**组成，每层是若干笔迹，每笔是一串带压感的点。
 所以可以精确撤销/重做、可以分层编辑、可以让用户接着改。
@@ -1383,6 +1394,75 @@ function latestTagViaGit() {
       },
     );
   });
+}
+
+/**
+ * 判参考图该走哪条复刻路，不用用户/模型去猜：
+ * 白底 + 色少 + 墨线多 → lineart；色阶少且平（梯度弱）→ flat；其余 → paint。
+ * 采样上限 20 万点，一张 1080×1440 大约 30ms。
+ */
+function detectRefStyle(img) {
+  const W = img.width;
+  const H = img.height;
+  const data = img.data;
+  const total = Math.max(1, W * H);
+  const step = Math.max(1, Math.floor(Math.sqrt(total / 200000)));
+  const buckets = new Map();
+  let n = 0;
+  let white = 0;
+  let ink = 0;
+  let colored = 0;
+  for (let y = 0; y < H; y += step) {
+    for (let x = 0; x < W; x += step) {
+      const i = (y * W + x) * 4;
+      if (data[i + 3] < 32) continue;
+      n += 1;
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (lum > 236) white += 1;
+      else if (lum < 90) ink += 1;
+      // 彩色像素：明度够、且 max-min 有明显差（线稿只有灰度抗锯齿，不算彩）
+      const hi = Math.max(r, g, b);
+      const lo = Math.min(r, g, b);
+      if (hi > 24 && (hi - lo) / hi > 0.15) colored += 1;
+      const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+      buckets.set(key, (buckets.get(key) || 0) + 1);
+    }
+  }
+  let edges = 0;
+  let strong = 0;
+  for (let y = 0; y + step < H; y += step) {
+    for (let x = 0; x + step < W; x += step) {
+      const i = (y * W + x) * 4;
+      const j = (y * W + x + step) * 4;
+      const k = ((y + step) * W + x) * 4;
+      edges += 1;
+      const d = Math.abs(data[i] - data[j]) + Math.abs(data[i + 1] - data[j + 1]) + Math.abs(data[i + 2] - data[j + 2])
+        + Math.abs(data[i] - data[k]) + Math.abs(data[i + 1] - data[k + 1]) + Math.abs(data[i + 2] - data[k + 2]);
+      if (d > 60) strong += 1;
+    }
+  }
+  const m = Math.max(1, n);
+  const whiteFrac = white / m;
+  const inkFrac = ink / m;
+  const colorFrac = colored / m;
+  const edgeDensity = edges ? strong / edges : 0;
+  const colorCount = [...buckets.values()].filter((c) => c / m >= 0.004).length;
+  let style = "paint";
+  // 几乎没有彩色 = 线稿（白底黑线/灰线，抖动和抗锯齿都还是灰阶）
+  if (colorFrac < 0.06 && whiteFrac > 0.35) style = "lineart";
+  // 彩色但色阶少、画面平（梯度弱）= 平涂
+  else if (colorCount <= 14 && edgeDensity < 0.14) style = "flat";
+  return {
+    style,
+    colorCount,
+    whiteFrac: Number(whiteFrac.toFixed(3)),
+    inkFrac: Number(inkFrac.toFixed(3)),
+    colorFrac: Number(colorFrac.toFixed(3)),
+    edgeDensity: Number(edgeDensity.toFixed(3)),
+  };
 }
 
 /** rect 参数统一成分数形式：接受 [x,y,w,h] 或 {x,y,w,h}，缺省即整幅。 */
@@ -2736,8 +2816,8 @@ export function apply(ctx, config = {}) {
       properties: {
         action: {
           type: "string",
-          enum: ["doc", "check", "copy", "posterize", "fix", "fill", "draw", "view", "ref", "trace", "pick", "compare", "palette", "select", "snapshot", "restore", "undo", "redo", "clear", "layer", "group", "import", "canvas", "export", "new"],
-          description: "要执行的动作。new 是另起一幅（可先保存当前、也可用图片建画布）；group 管图层组（建组/删组/改组/移层）。",
+          enum: ["doc", "check", "copy", "replicate", "posterize", "fix", "fill", "draw", "view", "ref", "trace", "pick", "compare", "palette", "select", "snapshot", "restore", "undo", "redo", "clear", "layer", "group", "import", "canvas", "export", "new"],
+          description: "要执行的动作。**复刻一张图只用 replicate**（给 path 就全自动：建画布→导入参考层→判型→跑管线→自检→diff，一条命令出成品）。new 是另起一幅；group 管图层组。",
         },
         points: {
           type: "array",
@@ -2838,7 +2918,15 @@ export function apply(ctx, config = {}) {
         },
         path: {
           type: "string",
-          description: "import: 本机图片的绝对路径（PNG/JPEG/WebP/GIF）。",
+          description: "import: 本机图片的绝对路径（PNG/JPEG/WebP/GIF）。replicate: 参考图绝对路径——给了就按它建画布、导入、判型、一路画完。",
+        },
+        autoCheck: {
+          type: "boolean",
+          description: "replicate: 画完自动跑一次关层自检（默认 true）；嫌慢给 false。",
+        },
+        autoFix: {
+          type: "boolean",
+          description: "replicate: 线稿/平涂覆盖率低于 92% 时自动 fix 补漏（默认 false）。",
         },
         dataUrl: { type: "string", description: "import: 图片 dataURL，和 path 二选一。" },
         width: { type: "number", description: "canvas: 新宽度 16~4096。" },
@@ -2911,8 +2999,8 @@ export function apply(ctx, config = {}) {
         fitStep: { type: "number", description: "trace / copy: 拟合后采样间距（像素），默认 3。小一点更贴原线，点也更多。" },
         style: {
           type: "string",
-          enum: ["lineart", "flat", "anime", "paint"],
-          description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（默认）；paint 完整 14 层栈——构图草稿/精线稿/线稿上色/闭塞线/固有色(拆 5 部件)/一级暗部/二级暗部/铺光/纹理/高光/镭射/氛围/调色，role 自动排 z 序与 blend；只在宿主侧算，有面板也一样。",
+          enum: ["auto", "lineart", "flat", "anime", "paint"],
+          description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（默认）；paint 完整 14 层栈——构图草稿/精线稿/线稿上色/闭塞线/固有色(拆 5 部件)/一级暗部/二级暗部/铺光/纹理/高光/镭射/氛围/调色，role 自动排 z 序与 blend；只在宿主侧算，有面板也一样。replicate 给 auto 就按参考图自动判（白底线稿→lineart、平涂→flat、其余→paint）。",
         },
         paintStep: { type: "number", description: "copy style=paint: 取样与笔距的基准（像素），默认 10。越小笔触越密，但塑形/过渡层会多。" },
         maxStrokes: { type: "number", description: "copy style=paint: 总笔数上限，默认 4000。按一级暗部/二级暗部/线稿/高光/闭塞/铺光/纹理/镭射/氛围等权重分，改大就是真变多。" },
@@ -3445,6 +3533,103 @@ export function apply(ctx, config = {}) {
               return { ok: true, revision: docs.revision, selection: docs.doc.selection, hint: `套索选区 ${points.length} 个点：之后落笔只保留圈内的点。` };
             }
             throw new Error("select 需要 rect=[x,y,w,h]、points=[[x,y]…]（套索），或 clearSelection=true 清掉");
+          }
+          case "replicate": {
+            // 一句话复刻：给参考图路径 → 建画布 → 导入 → 判型 → 跑管线 → 自检 → 出报告。
+            const started = Date.now();
+            const wantStyle = ["auto", "paint", "flat", "lineart", "anime"].includes(args.style) ? args.style : "auto";
+            let refFile = null;
+            let refMeta = null;
+            if (typeof args.path === "string" && args.path.trim()) {
+              const src = path.resolve(args.path.trim());
+              if (!existsSync(src)) throw new Error(`找不到参考图：${src}`);
+              const buffer = readFileSync(src);
+              const info = probeImage(buffer);
+              if (!info) throw new Error("认不出这张图（只支持 PNG / JPEG / WebP / GIF）");
+              if (docs.doc.layers.some((l) => (l.strokes || []).length > 0)) docs.snapshot("replicate 前");
+              const W = Math.max(16, Math.min(4096, Math.round(Number(args.width) || info.width)));
+              const H = Math.max(16, Math.min(4096, Math.round(Number(args.height) || info.height)));
+              docs.reset({ width: W, height: H, background: args.background || "#ffffff" });
+              const imported = docs.importImage({ buffer, name: args.name || "参考图", opacity: 1 });
+              refFile = path.join(dir, imported.layer.image.file);
+              refMeta = { name: imported.layer.name, sourceWidth: info.width, sourceHeight: info.height };
+            } else {
+              const layer = docs.doc.layers.find((l) => l.image && l.image.file);
+              if (!layer) throw new Error('画布上没有参考图：给 path="本机图片绝对路径"，或先 action=import');
+              refFile = path.join(dir, layer.image.file);
+              refMeta = { name: layer.name, sourceWidth: layer.image.w, sourceHeight: layer.image.h };
+            }
+            // 判型：白底线稿 / 平涂色块 / 厚涂，三选一（也可以 style= 强制覆盖）
+            const { loadImage } = await import("./pixels.js");
+            const surface = await loadImage(refFile);
+            const detect = detectRefStyle(surface);
+            const style = wantStyle === "auto" ? detect.style : wantStyle;
+            const copyStyle = style === "lineart" ? "lineart" : (style === "flat" ? "flat" : (style === "anime" ? "anime" : "paint"));
+            const copied = await definition.execute({
+              action: "copy",
+              style: copyStyle,
+              maxStrokes: args.maxStrokes,
+              paintStages: args.paintStages,
+              paintStep: args.paintStep,
+              paintColors: args.paintColors,
+              paintBlocks: args.paintBlocks,
+              colors: args.colors,
+              paintPasses: args.paintPasses,
+              rect: args.rect,
+            });
+            if (!copied || copied.ok === false) {
+              return { ok: false, error: (copied && copied.error) || "copy 失败", revision: docs.revision };
+            }
+            let checked = null;
+            if (args.autoCheck !== false) {
+              try {
+                checked = await definition.execute({ action: "check" });
+              } catch {
+                checked = null;
+              }
+            }
+            let fixed = null;
+            if (args.autoFix === true && style !== "paint" && copied.metrics && Number(copied.metrics.coveragePct) < 92) {
+              try {
+                fixed = await definition.execute({ action: "fix", target: 92, maxRounds: 2 });
+              } catch {
+                fixed = null;
+              }
+            }
+            const metrics = copied.metrics || null;
+            // 整幅覆盖率会被白底稀释：白底 78% 的线稿，100% 画满也只有 22%。再给一个相对墨迹的口径。
+            const inkShare = Math.max(0.02, 1 - detect.whiteFrac);
+            const inkCoveragePct = metrics && metrics.coveragePct !== undefined && metrics.coveragePct !== null
+              ? Math.min(100, Math.round((Number(metrics.coveragePct) / inkShare) * 10) / 10)
+              : null;
+            const nextSteps = [];
+            if (metrics && Number(metrics.coveragePct) < 80) {
+              nextSteps.push(style === "paint"
+                ? "覆盖率偏低：paintStep 调到 8~6、maxStrokes 加到 6000~8000 再 replicate 一次"
+                : "覆盖率偏低：action=fix target=92 maxRounds=3 补漏");
+            }
+            if (checked && Array.isArray(checked.warnings)) nextSteps.push(...checked.warnings);
+            if (style === "paint") {
+              nextSteps.push('逐层验：action=view layer="一级暗部" rect=[x,y,w,h] zoom=2；只补某几步给 paintStages');
+            }
+            return {
+              ok: true,
+              revision: docs.revision,
+              style,
+              styleSource: wantStyle === "auto" ? "detected" : "manual",
+              detect,
+              canvas: { width: docs.doc.width, height: docs.doc.height },
+              ref: { ...refMeta, width: surface.width, height: surface.height },
+              layers: copied.paintLayers || copied.created || [],
+              strokes: docs.summary().strokes,
+              metrics,
+              inkCoveragePct,
+              check: checked ? { baseCoveragePct: checked.baseCoveragePct, warnings: checked.warnings || [] } : null,
+              fixed,
+              ms: Date.now() - started,
+              next: nextSteps,
+              hint: `一条命令完成复刻（${style}${wantStyle === "auto" ? "，自动判型" : ""}）：${(copied.created || []).length} 个图层、${docs.summary().strokes} 笔${metrics ? `，覆盖率 ${metrics.coveragePct}%` : ""}。参考图留在最底层的图片层里，可 locked=true 钉住；不满意就调 paintStep / maxStrokes 重跑。`,
+            };
           }
           case "copy": {
             const style = args.style === "lineart" || args.style === "flat" || args.style === "paint" ? args.style : "anime";

@@ -216,6 +216,28 @@ https://github.com/RUO-MO/dsh-draworld
 
 **五步 paint → v3 层**：`base→固有色平铺(base)`、`block→一级暗部(shadow1·multiply)`、`blend→二级暗部(shadow2·multiply)`、`edge→精线稿(line·multiply)`、`accent→高光(highlight·screen)`。层序由 role 决定，不再依赖 append 顺序。
 
+**复刻只要一条命令**（不用自己拼 copy / trace / compare / fix）：
+
+```
+node tools/replicate.mjs --ref 参考图.png --out 成品.png
+```
+
+或让模型调 `paint_canvas action=replicate path="D:\ref\xxx.png"`。
+
+它一次跑完：按图建画布 → 参考图压成最底图片层 → **判型** → 对应管线 → 关层自检 → diff，打印一份报告（判型依据、层数、笔数、整幅/墨迹两种覆盖率、ΔE、下一步建议）。
+
+判型规则（`detectRefStyle`，采样 20 万点，约 30ms）：
+
+| 条件 | 走哪条 |
+|---|---|
+| 彩色像素 < 6% 且白底 > 35% | `lineart` — 白底墨线，只出线稿 |
+| 量化色数 ≤ 14 且边缘密度 < 14% | `flat` — 平涂色块 |
+| 其余 | `paint` — 14 层栈 |
+
+参数只有几个：`--ref` 必填；`--style auto|paint|flat|lineart` 强制覆盖判型；`--strokes 4000` 总笔数（paint）；`--step 10` 笔距；`--autofix` 让线稿/平涂自动补漏；`--no-check` 跳过自检；`--out` 成品路径。
+
+**覆盖率要看两个数**：整幅覆盖率会被白底稀释（白底 78% 的线稿，画满也只有 22%），所以报告同时给 `coveragePct`（整幅）和 `inkCoveragePct`（相对参考图非白区域）。判断"画够没有"看后者。
+
 **复刻一张图**的闭环：彩稿分两种走法——平涂/线色分明的走 `posterize`（色阶分区铺色 ± 边界线稿）；厚涂、渐变、火焰、毛发这种没有闭合边界的走 `copy style=paint`（五步铺色，默认 5 层、约 2000 笔）；纯线稿走 `copy`/`trace` → 再 `fix` 补漏；想手工精修再按 `ref` 看细节 → `palette` 定配色 → `trace` 抽轮廓 → `pick` 确认某点在不在线上 → `draw`（长线用 `batches`）→ `view layer=… rect=… zoom=2` 看自己那块 → `compare` 看差多少（`coveragePct` 往 90+ 推、`extraPct` 压下去）→ 收尾前 `snapshot` 兜底。整段流程与协议文本都写进了会话提示词，模型看得到。
 
 **`style=paint` 14 层栈复刻出来的样子**（1080×1440 彩稿 → 14 层：固有色 400 块 + 暗部/线稿/纹理/高光等约 3900 笔；v3 层缓冲合成，shadow/line 走 multiply、highlight 走 screen，全矢量可编辑，无图片层）：
@@ -255,7 +277,8 @@ https://github.com/RUO-MO/dsh-draworld
 - **`paint` / `posterize` 只保留一份实现（0.1.42 起）**：五步 paint 管线、posterize 色阶分区都只在宿主 `pixelops.js` 里，有面板也固定走宿主——不再出现「有面板出 160 根乱线、没面板才画对」的两套结果。工具回报里 `computedBy` 会写 `host` 或 `panel`；`copy` / `trace` 这些仍自动择一，想强制宿主排查就给 `forceHeadless=true`。
 - **工具这一轮还没挂上时也能算**：`POST /canvas-api/pixel {kind:"copy", params:{style:"paint", …}}` 直接调宿主像素引擎，返回 `paintStages`（每步的笔迹/色块），再按层 `POST /canvas-api/stroke` 落画布——不用再自己写 Node 脚本 import `pixelops.js`。`/stroke` 现在也认 `mode:"fill"` 与 `holes`，铺底的大色块能直接推。
 - **`trace` 带调参反馈（0.1.39 起）**：返回体里多了 `stats` —— `inkRatio`（墨迹占比，判断阈值是不是把阴影也吃进来了）、`widthAvg/Min/Max`（量出来的线宽，拿来设笔刷 size）、`pointsPerLine`（重采样疏密，对应 `fitStep`/`step`）、`droppedPct`（被 `minLength` 丢掉的短段比例）。调 `threshold`/`tolerance`/`fitStep` 时看这几个数，不用只靠肉眼比成品。
-- **画的过程能看见了（0.1.40 起）**：前端 tick 里发现「最上层追加了普通笔迹、其他层没变」就直接 paintStroke 补画那一笔（paintAppended），不再整幅 enderDoc 重绘；轮询 500ms。模型一批 300 笔过去，画布是逐笔长出来的，跳变间隔从 0.7 秒缩到半秒。
+- **画的过程能看见了（0.1.40 起）**：前端 tick 里发现「最上层追加了普通笔迹、其他层没变」就直接 paintStroke 补画那一笔（paintAppended），不再整幅 
+enderDoc 重绘；轮询 500ms。模型一批 300 笔过去，画布是逐笔长出来的，跳变间隔从 0.7 秒缩到半秒。
 - **图片类型按内容判**：`import` 不看扩展名，读魔数认 PNG / JPEG / WebP / GIF，缓存名统一是 `img-<stamp>-<rand>.<真扩展名>`；`ref` 遇到非 PNG 会先转一份 `views/ref-…-<mtime>.png` 再交给 `read_image`（同一文件按 mtime 复用，原文件保留不动）。
 
 **填色边界**：`copy` 走中心线时，色块另跑一遍边界追踪取闭合轮廓（骨架不闭合），洞按嵌套层数 even-odd 挖掉；`fill` 的泛洪边界只认笔迹（不含已填色块），区域撞到「超过画布 62%」会拒填并提示先有线稿或用 `rect` 收窄。
@@ -306,6 +329,8 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.1.48**：复刻加单一入口——`action=replicate`（给 path 就建画布→导入→判型→跑管线→自检→diff）与 `tools/replicate.mjs` 一条 CLI 命令出成品。判型按「彩色像素占比 + 白底占比 + 量化色数 + 边缘密度」三选一（lineart / flat / paint），采样 20 万点约 30ms。报告新增 `inkCoveragePct`（相对参考图非白区域的覆盖率）——整幅覆盖率会被白底稀释，白底 78% 的线稿画满也只有 22%。顺手修 `copy` 线稿路径的 `maxLines` 默认 160 → 2400、`minLength` 16 → 8（原来 160 条只够画个记号，覆盖率只有 2%）。`replicate` 支持 `rect` 只复刻局部、`autoFix` 自动补漏、`autoCheck=false` 跳过自检。PROTOCOL 把这条命令提到了最前面。
+eplicate 支持 
 
 **0.1.47**：修「装了新版但界面还说已是最新」——`localVersion` 原来在进程启动时算一次就冻住（`readLocalVersion()` 读插件目录的 `package.json`），运行中 pnpm/npm 覆盖了副本它也不认；改成每次 `checkUpdate` 都重新读。顺带把定时检查从 **6 小时缩到 30 分钟**，发版后最多半小时就能在界面上看到，不用重启。`/canvas-api/update` 现在回报的 `local` 永远是当前磁盘上的真实版本。
 

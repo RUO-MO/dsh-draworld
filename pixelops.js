@@ -1362,8 +1362,9 @@ export async function runHeadless(kind, params, doc, resolve) {
       fitStep: params.fitStep || 3,
       threshold: params.threshold,
       tolerance: params.tolerance,
-      minLength: params.minLength === undefined ? 16 : params.minLength,
-      maxLines: params.maxLines || 160,
+      minLength: params.minLength === undefined ? 8 : params.minLength,
+      // 160 条只够画个记号：1080×1440 的线稿本来就上千段，默认给足
+      maxLines: params.maxLines || 2400,
       maxPointsPerLine: params.maxPointsPerLine || 120,
     });
     const palette = kmeansColors(cut.data, Math.max(2, Math.min(8, Number(params.colors) || 6)));

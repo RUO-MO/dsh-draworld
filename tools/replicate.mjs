@@ -1,0 +1,100 @@
+// 一条命令复刻：node tools/replicate.mjs --ref 参考图.png
+// 判型 → 跑管线 → 自检 → 导出 PNG → 打印报告。不需要开 DSH。
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { apply } from '../index.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const argv = process.argv.slice(2);
+const arg = (name, fallback) => {
+  const i = argv.indexOf(`--${name}`);
+  return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : fallback;
+};
+const flag = (name) => argv.includes(`--${name}`);
+
+const refArg = arg('ref', argv.find((a) => /\.(png|jpe?g|webp|gif)$/i.test(a)) || '');
+if (!refArg) {
+  console.error('用法：node tools/replicate.mjs --ref 参考图.png [--style auto|paint|flat|lineart] [--strokes 4000] [--step 10] [--out 成品.png]');
+  process.exit(1);
+}
+const ref = path.resolve(refArg);
+if (!fs.existsSync(ref)) {
+  console.error(`找不到参考图：${ref}`);
+  process.exit(1);
+}
+
+const style = arg('style', 'auto');
+const maxStrokes = Number(arg('strokes', '4000')) || 4000;
+const paintStep = Number(arg('step', '10')) || 10;
+const outArg = arg('out', '');
+const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'draworld-replicate-'));
+
+let definition = null;
+const services = {
+  tools: { register: (d) => { definition = d; return () => {}; } },
+  systemPrompt: { section: () => () => {} },
+  agents: { get: () => null, list: () => [] },
+  webServer: null,
+};
+const dispose = apply({ get: (n) => services[n] || null, on: () => () => {} }, { dir: workDir, toolScope: 'global', updateCheck: false });
+
+const t0 = Date.now();
+const res = await definition.execute({
+  action: 'replicate',
+  path: ref,
+  style,
+  maxStrokes,
+  paintStep,
+  autoCheck: !flag('no-check'),
+  autoFix: flag('autofix'),
+});
+if (!res || res.ok === false) {
+  console.error(`复刻失败：${(res && res.error) || '未知错误'}`);
+  process.exit(1);
+}
+
+const previewFile = path.join(workDir, 'preview.png');
+let outPath = '';
+if (outArg) {
+  outPath = path.resolve(outArg);
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  if (fs.existsSync(previewFile)) {
+    fs.copyFileSync(previewFile, outPath);
+  } else {
+    const exported = await definition.execute({ action: 'export' });
+    const picked = (exported && (exported.path || exported.file)) || '';
+    if (picked && fs.existsSync(picked)) fs.copyFileSync(picked, outPath);
+    else outPath = '';
+  }
+}
+
+const m = res.metrics || {};
+const lines = [
+  '',
+  `参考图   ${ref}`,
+  `判型     ${res.style}${res.styleSource === 'detected' ? '（自动）' : '（指定）'}  ·  色数 ${res.detect.colorCount}  白底 ${(res.detect.whiteFrac * 100).toFixed(0)}%  墨 ${(res.detect.inkFrac * 100).toFixed(0)}%  边缘 ${(res.detect.edgeDensity * 100).toFixed(0)}%`,
+  `画布     ${res.canvas.width}×${res.canvas.height}`,
+  `图层     ${res.layers.length} 个 · ${res.strokes} 笔`,
+  `覆盖率   ${m.coveragePct === undefined ? '—' : `${m.coveragePct}%`}${res.inkCoveragePct === undefined || res.inkCoveragePct === null ? '' : `（相对墨迹 ${res.inkCoveragePct}%）`}${m.extraPct === undefined ? '' : `  多画 ${m.extraPct}%`}${m.meanColorDiff === undefined ? '' : `  色差 ${m.meanColorDiff}`}${m.meanDeltaE === undefined ? '' : `（ΔE≈${m.meanDeltaE}）`}`,
+];
+if (res.check) {
+  lines.push(`自检     06 固有色覆盖 ${res.check.baseCoveragePct}%${res.check.warnings.length ? `  ·  ${res.check.warnings.join(' / ')}` : '  ·  没有层超载'}`);
+}
+if (outPath) lines.push(`成品     ${outPath}`);
+lines.push(`耗时     ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+if (res.next && res.next.length) {
+  lines.push('', '下一步建议：');
+  for (const n of res.next) lines.push(`  · ${n}`);
+}
+console.log(lines.join('\n'));
+console.log('');
+console.log('图层明细：');
+for (const l of res.layers) {
+  console.log(`  ${String(l.role || '-').padEnd(11)} ${String(l.name).padEnd(14)} ${String(l.kind).padEnd(6)} ${String(l.items).padStart(5)}  ${l.blend || 'normal'}${l.clipTo ? `  ↳${l.clipTo}` : ''}`);
+}
+
+dispose();
+fs.rmSync(workDir, { recursive: true, force: true });
+process.exit(0);
