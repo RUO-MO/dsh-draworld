@@ -30,6 +30,24 @@ const maxStrokes = Number(arg('strokes', '4000')) || 4000;
 const paintStep = Number(arg('step', '10')) || 10;
 const target = Number(arg('target', '0')) || 0;
 const rounds = Number(arg('rounds', '3')) || 3;
+// 这几个是 paint 管线的调参入口，以前 CLI 只认 strokes/step，
+// 传 --paintColors 之类会被静默丢掉，命令行和工具报的数值对不上
+const numArg = (name) => {
+  const raw = arg(name, '');
+  if (raw === '') return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : undefined;
+};
+const paintOpts = {
+  paintColors: numArg('paintColors') !== undefined ? numArg('paintColors') : numArg('colors'),
+  paintBlocks: numArg('paintBlocks'),
+  paintBaseMinArea: numArg('paintBaseMinArea'),
+  paintEdgeMinLength: numArg('paintEdgeMinLength'),
+  paintEdgeMaxLines: numArg('paintEdgeMaxLines'),
+  paintMinLum: numArg('paintMinLum'),
+  paintStages: arg('paintStages', '') || undefined,
+};
+for (const k of Object.keys(paintOpts)) if (paintOpts[k] === undefined) delete paintOpts[k];
 const rectArg = arg('rect', '');
 const rect = rectArg ? rectArg.split(',').map(Number) : undefined;
 const formats = String(arg('formats', 'png')).split(',').map((s) => s.trim()).filter(Boolean);
@@ -57,6 +75,7 @@ const res = await definition.execute({
   target,
   maxRounds: rounds,
   rect,
+  ...paintOpts,
 });
 if (!res || res.ok === false) {
   console.error(`复刻失败：${(res && res.error) || '未知错误'}`);
@@ -100,11 +119,14 @@ const lines = [
   `图层     ${res.layers.length} 个 · ${res.strokes} 笔`,
   `覆盖率   ${m.coveragePct === undefined ? '—' : `${m.coveragePct}%`}${res.inkCoveragePct === undefined || res.inkCoveragePct === null ? '' : `（相对墨迹 ${res.inkCoveragePct}%）`}${m.extraPct === undefined ? '' : `  多画 ${m.extraPct}%`}${m.meanColorDiff === undefined ? '' : `  色差 ${m.meanColorDiff}`}${m.meanDeltaE === undefined ? '' : `（ΔE≈${m.meanDeltaE}）`}`,
 ];
+if (process.env.DSH_DEBUG_METRICS === '1') lines.push(`metrics   ${Object.keys(m).join(',')}`);
 if (res.convergence) {
   const c = res.convergence;
-  const full = c.fullCoveragePct === undefined || c.fullCoveragePct === null ? '' : `，对应整幅 ${c.fullCoveragePct}%`;
-  const blank = c.blankPct === undefined ? '' : `（白底 ${c.blankPct}% 不落笔，所以整幅上不去是正常的）`;
-  lines.push(`收敛     非白区 ${c.inkCoveragePct}% / 目标 ${Math.round(c.target * 100)}%${full}  ·  ${c.reached ? '已达标' : '未达标'}  ·  ${c.rounds} 轮${blank}`);
+  const fmt = (v) => (v === undefined || v === null ? '—' : String(v));
+  const aim = c.aimFullPct === undefined ? Math.round(c.target * 100) : c.aimFullPct;
+  const overAim = c.overAim ? `（目标 ${Math.round(c.target * 100)}% 超过可画上限，按 ${aim}% 追）` : '';
+  const blank = c.blankPct === undefined ? '' : `（白底 ${c.blankPct}% 不落笔）`;
+  lines.push(`收敛     整幅 ${fmt(c.fullCoveragePct)}% / 目标 ${aim}%  ·  ${c.reached ? '已达标' : '未达标'}  ·  ${c.rounds} 轮${overAim}${blank}  ·  非白区 ${fmt(c.inkCoveragePct)}%`);
 }
 if (res.check) {
   lines.push(`自检     06 固有色覆盖 ${res.check.baseCoveragePct}%${res.check.warnings.length ? `  ·  ${res.check.warnings.join(' / ')}` : '  ·  没有层超载'}`);

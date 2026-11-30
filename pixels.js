@@ -850,18 +850,59 @@ export function posterizeFills(imageData, w, h, opts = {}) {
     }
   }
   const rings = [];
+  // 连通域拆开再提轮廓。
+  // 以前把一整个色类的像素合成一张 mask 再 marching squares，不相邻的碎片会被 stitch
+  // 串成一个奇形怪状的大环：一块暖棕能横穿整条白衣，形状和颜色彻底对不上。
+  const maskComponents = (mask, minPix) => {
+    const seen = new Uint8Array(w * h);
+    const stack = [];
+    const out = [];
+    for (let p0 = 0; p0 < w * h; p0 += 1) {
+      if (!mask[p0] || seen[p0]) continue;
+      seen[p0] = 1;
+      stack.length = 0;
+      stack.push(p0);
+      const pix = [];
+      let x0 = w, y0 = h, x1 = -1, y1 = -1;
+      while (stack.length) {
+        const q = stack.pop();
+        pix.push(q);
+        const x = q % w;
+        const y = (q - x) / w;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+        if (x > 0 && mask[q - 1] && !seen[q - 1]) { seen[q - 1] = 1; stack.push(q - 1); }
+        if (x < w - 1 && mask[q + 1] && !seen[q + 1]) { seen[q + 1] = 1; stack.push(q + 1); }
+        if (y > 0 && mask[q - w] && !seen[q - w]) { seen[q - w] = 1; stack.push(q - w); }
+        if (y < h - 1 && mask[q + w] && !seen[q + w]) { seen[q + w] = 1; stack.push(q + w); }
+      }
+      if (pix.length >= minPix) out.push({ pix, x0, y0, x1, y1 });
+    }
+    return out;
+  };
   for (let c = 0; c < pal.length; c += 1) {
     const mask = new Uint8Array(w * h);
-    let area = 0;
-    for (let p = 0; p < w * h; p += 1) {
-      if (idx[p] === c) {
-        mask[p] = 1;
-        area += 1;
-      }
+    for (let p = 0; p < w * h; p += 1) if (idx[p] === c) mask[p] = 1;
+    const compMin = Math.max(8, Math.round(minArea * 0.4));
+    for (const cc of maskComponents(mask, compMin)) {
+    const px0 = Math.max(0, cc.x0 - 1);
+    const py0 = Math.max(0, cc.y0 - 1);
+    const px1 = Math.min(w - 1, cc.x1 + 1);
+    const py1 = Math.min(h - 1, cc.y1 + 1);
+    const sw = px1 - px0 + 1;
+    const sh = py1 - py0 + 1;
+    if (sw < 3 || sh < 3) continue;
+    const sub = new Uint8Array(sw * sh);
+    for (const q of cc.pix) {
+      const x = q % w;
+      const y = (q - x) / w;
+      sub[(y - py0) * sw + (x - px0)] = 1;
     }
-    if (area < minArea) continue;
-    for (const raw of stitchSegments(marchingSquares(mask, w, h))) {
-      const pts = raw.map((p) => [p[0] / 2, p[1] / 2]);
+    const area = cc.pix.length;
+    for (const raw of stitchSegments(marchingSquares(sub, sw, sh))) {
+      const pts = raw.map((p) => [p[0] / 2 + px0, p[1] / 2 + py0]);
       if (pts.length < 4) continue;
       if (Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) > 2) continue;
       pts.pop();
@@ -876,7 +917,55 @@ export function posterizeFills(imageData, w, h, opts = {}) {
         Number(Math.max(0, Math.min(h - 1, p[1])).toFixed(1)),
       ]);
       if (simplified.length < 3) continue;
-      rings.push({ color: palette[c].hex, c, pts: simplified, area: Math.abs(sa), sign: Math.sign(sa), bbox: bboxOf(simplified), holes: [] });
+      const bb2 = bboxOf(simplified);
+      // 颜色必须和「这块实际盖住的区域」一致。
+      // 直接取平均会把亮部和阴影平均成一片浑色（脸会从粉白变成一整块棕），
+      // 所以取「这块里出现最多的那档色」——那才是人眼读到的颜色，
+      // 阴影和过渡交给上层笔去表现。
+      const hist = new Map();
+      const stride = Math.max(2, Math.round(Math.sqrt(Math.abs(sa) / 500)) || 2);
+      for (let y = Math.max(0, Math.floor(bb2.y0)); y <= Math.min(h - 1, Math.ceil(bb2.y1)); y += stride) {
+        for (let x = Math.max(0, Math.floor(bb2.x0)); x <= Math.min(w - 1, Math.ceil(bb2.x1)); x += stride) {
+          if (!pointInPolygon(x, y, simplified)) continue;
+          const ii = (y * w + x) * 4;
+          if (imageData[ii + 3] < 16) continue;
+          const r = imageData[ii], g = imageData[ii + 1], b = imageData[ii + 2];
+          const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+          let e = hist.get(key);
+          if (!e) { e = { n: 0, r: 0, g: 0, b: 0 }; hist.set(key, e); }
+          e.n += 1; e.r += r; e.g += g; e.b += b;
+        }
+      }
+      let best = null;
+      for (const e of hist.values()) if (!best || e.n > best.n) best = e;
+      // 固有色就是「这块人眼读到的颜色」：主导色的中位样本。
+      // 不人为提亮——每块都提亮会把块与块之间的明暗差抹平，整幅就变平了。
+      // 层次靠块本身的色差 + 线稿，不靠上层的暗部笔（色板一密，tone 就接近 0，那些笔是空的）。
+      let realHex = palette[c].hex;
+      if (best && best.n >= 6) {
+        const keyOf = (r, g, b) => ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        const bestKey = keyOf(Math.round(best.r / best.n), Math.round(best.g / best.n), Math.round(best.b / best.n));
+        const samples = [];
+        for (let y = Math.max(0, Math.floor(bb2.y0)); y <= Math.min(h - 1, Math.ceil(bb2.y1)); y += stride) {
+          for (let x = Math.max(0, Math.floor(bb2.x0)); x <= Math.min(w - 1, Math.ceil(bb2.x1)); x += stride) {
+            if (!pointInPolygon(x, y, simplified)) continue;
+            const ii = (y * w + x) * 4;
+            if (imageData[ii + 3] < 16) continue;
+            const r = imageData[ii], g = imageData[ii + 1], b = imageData[ii + 2];
+            if (keyOf(r, g, b) !== bestKey) continue;
+            samples.push([0.299 * r + 0.587 * g + 0.114 * b, r, g, b]);
+          }
+        }
+        if (samples.length >= 4) {
+          samples.sort((p, q) => p[0] - q[0]);
+          const pick = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.5))];
+          realHex = toHex(pick[1], pick[2], pick[3]);
+        } else {
+          realHex = toHex(Math.round(best.r / best.n), Math.round(best.g / best.n), Math.round(best.b / best.n));
+        }
+      }
+      rings.push({ color: realHex, c, pts: simplified, area: Math.abs(sa), sign: Math.sign(sa), bbox: bb2, holes: [] });
+    }
     }
   }
   // 正反两种环都当成独立色块，按面积从大到小铺：大块先垫底，小块压上去。
@@ -1188,6 +1277,10 @@ async function drawLayerSurface(surf, layer, opts = {}) {
     if (alpha <= 0) continue;
     if (s.mode === "fill") {
       fillPolygon(surf, s.points || [], s.holes || [], rgb, alpha);
+      // 与 renderOps 保持同一套填缝逻辑，否则面板/导出的 png 和 CLI 出的 png 会在
+      // 色块交界处差出一圈白缝（用户明确抱怨过「版本不一致」）
+      const ring = (s.points || []).filter((p) => Array.isArray(p));
+      if (ring.length >= 3) strokeCapsule(surf, ring.concat([ring[0]]), 0.8, rgb, alpha);
     } else {
       const size = Number(s.size) || 8;
       strokeCapsule(surf, s.points || [], size / 2, rgb, alpha);
@@ -1328,6 +1421,108 @@ export function zoomSurface(surf, zoom) {
     }
   }
   return out;
+}
+
+/**
+ * 把一组绘制指令光栅化成 RGBA surface。
+ * 只模拟 normal 混合：闭环「渲染 → 做差 → 补笔」必须和真实画面的叠加语义一致，
+ * 所以补笔统一走 normal，不依赖 multiply/screen 这类宿主端混合。
+ */
+export function renderOps(w, h, ops, into) {
+  const surf = into || makeSurface(w, h);
+  const d = surf.data;
+  for (const op of ops) {
+    if (!op) continue;
+    if (op.kind === "fill") {
+      fillPolygon(surf, op.points || [], op.holes || [], parseColor(op.color), op.alpha === undefined ? 1 : op.alpha);
+      // 相邻色块各自向内缩，交界处会留 1px 白缝（彩稿脸上尤其明显）。
+      // 沿轮廓补一圈同色细描边把缝填掉；op.grow 可关（0）或调粗。
+      const grow = op.grow === undefined ? 1.6 : Number(op.grow);
+      const ring = (op.points || []).filter((p) => Array.isArray(p));
+      if (grow > 0 && ring.length >= 3) {
+        renderOps(w, h, [{
+          kind: "stroke",
+          color: op.color,
+          points: ring.concat([ring[0]]),
+          size: grow,
+          opacity: op.alpha === undefined ? 1 : op.alpha,
+          taper: false,
+        }], surf);
+      }
+      continue;
+    }
+    if (op.kind !== "stroke") continue;
+    const pts = (op.points || []).filter((p) => Array.isArray(p));
+    if (pts.length < 2) continue;
+    const rgb = parseColor(op.color);
+    const alpha = op.opacity === undefined ? 1 : op.opacity;
+    const size = Math.max(0.6, Number(op.size) || 4);
+    const segs = [];
+    let maxR = 0.6;
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      let r = size / 2;
+      if (op.taper !== false) {
+        const t0 = pts[i].length > 2 ? pts[i][2] : 1;
+        const t1 = pts[i + 1].length > 2 ? pts[i + 1][2] : 1;
+        r = (size / 2) * ((0.35 + 0.65 * t0) + (0.35 + 0.65 * t1)) / 2;
+      }
+      segs.push([pts[i], pts[i + 1], r]);
+      if (r > maxR) maxR = r;
+    }
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [a, b] of segs) {
+      x0 = Math.min(x0, a[0], b[0]);
+      x1 = Math.max(x1, a[0], b[0]);
+      y0 = Math.min(y0, a[1], b[1]);
+      y1 = Math.max(y1, a[1], b[1]);
+    }
+    x0 = Math.max(0, Math.floor(x0 - maxR - 1));
+    y0 = Math.max(0, Math.floor(y0 - maxR - 1));
+    x1 = Math.min(w - 1, Math.ceil(x1 + maxR + 1));
+    y1 = Math.min(h - 1, Math.ceil(y1 + maxR + 1));
+    if (x1 < x0 || y1 < y0) continue;
+    // 一笔要先合并成一张覆盖率图再混合一次。
+    // 逐段直接 blend 会让笔自身的重叠段反复叠自己，半透明笔就变成不透明，闭环做差会一路过冲。
+    const bw = x1 - x0 + 1;
+    const bh = y1 - y0 + 1;
+    const mask = new Uint8Array(bw * bh);
+    for (const [a, b, r] of segs) {
+      const dist = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const steps = Math.max(1, Math.ceil(dist / Math.max(0.6, r * 0.5)));
+      for (let s = 0; s <= steps; s += 1) {
+        const t = s / steps;
+        const cx = a[0] + (b[0] - a[0]) * t;
+        const cy = a[1] + (b[1] - a[1]) * t;
+        const ix0 = Math.max(x0, Math.floor(cx - r));
+        const ix1 = Math.min(x1, Math.ceil(cx + r));
+        const iy0 = Math.max(y0, Math.floor(cy - r));
+        const iy1 = Math.min(y1, Math.ceil(cy + r));
+        for (let y = iy0; y <= iy1; y += 1) {
+          for (let x = ix0; x <= ix1; x += 1) {
+            const dd = Math.hypot(x - cx, y - cy);
+            if (dd > r + 0.5) continue;
+            const cov = dd <= r - 0.5 ? 255 : Math.round(255 * (r + 0.5 - dd));
+            if (cov <= 0) continue;
+            const mi = (y - y0) * bw + (x - x0);
+            if (cov > mask[mi]) mask[mi] = cov;
+          }
+        }
+      }
+    }
+    for (let y = y0; y <= y1; y += 1) {
+      for (let x = x0; x <= x1; x += 1) {
+        const m = mask[(y - y0) * bw + (x - x0)];
+        if (!m) continue;
+        const a = alpha * (m / 255);
+        const i = (y * w + x) * 4;
+        d[i] = d[i] * (1 - a) + rgb[0] * a;
+        d[i + 1] = d[i + 1] * (1 - a) + rgb[1] * a;
+        d[i + 2] = d[i + 2] * (1 - a) + rgb[2] * a;
+        if (d[i + 3] < 255 * a) d[i + 3] = 255 * a;
+      }
+    }
+  }
+  return surf;
 }
 
 export { makeSurface };

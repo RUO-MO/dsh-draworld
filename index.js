@@ -433,7 +433,7 @@ const PROTOCOL = `**要复刻一张图，第一条命令就用它，不要自己
 
 **最省事的复刻就两条命令**（不需要自己估坐标、算配色、找缺口）：
 - \`action=copy style=anime\`（或 lineart / flat / paint）：自动抽轮廓、按区域配主色、建「色块 / 线稿」两层，描线默认走三次贝塞尔拟合（长弧一条曲线走完，比磨圆更像手画），每根线按量出来的原线宽落笔，并顺带跑一次 compare，直接给出覆盖率；要粗细分层加 \`splitLines=true\`；
-  \`style=paint\` 是另一条路（0.1.44 起是**完整 14 层栈**，不是网格点彩）：01 构图草稿（粗轮廓、锁定、低透明度）→ 03 精线稿（色阶边界、multiply）→ 04 线稿上色（clip 到 03、锁定透明像素）→ 05 闭塞线（比固有色暗很多的窄缝）→ 06 固有色平铺（按颜色+位置拆 06a 皮肤 / 06b 头发 / 06c 上装 / 06d 下装 / 06e 道具，大色块 fill）→ 07 一级暗部 / 08 二级暗部（tone map 暗区、multiply）→ 09 铺光大关系（亮区宽笔、overlay）→ 10 材质纹理（程序纸纹、clip 到 06）→ 11 高光（screen、clip 到 06）→ 12 镭射反光（沿高光、linear-dodge）→ 13 氛围光效（边缘宽笔、overlay）→ 14 调色调整（参数化，不落笔）。**一次只画一层**；\`paintStages="base,edge"\` 只跑其中几步（重跑自动 snapshot）。总笔数默认 4000，按 weight 分给各层。\`paintColors\` / \`paintBlocks\` 调固有色，\`paintStep\` 调笔距（默认 10）。paint 固定走宿主侧引擎，回报 \`computedBy=host\`、\`paintStats\`（覆盖率/场强/丢弃块）和 \`paintLayers\`（每层 role/blend/clipTo）。fix 的墨迹补漏不适用于彩稿；用 \`action=check\` 做关层自检和 06 覆盖率检查。
+  \`style=paint\` 走**闭环四阶段**（0.1.59 起，按画师顺序，不是先铺色再补草图）：① **草稿**（主体轮廓降采样描 3~5 条粗线，铅笔色低透明）→ ② **色稿**（按部件拆 \`色稿-头发/上装/下装/道具/手/脸\` 六层，只铺固有色、故意画平）→ ③ **线稿**（Sobel 前 7% 梯度提墨迹再描线，线色取原图最暗色）→ ④ **成稿**（四轮「渲染-做差-补笔」：把已画的渲染成图跟原图做差，误差大的点按降序取上限、用顺方向场的长笔补，补完再算误差，不降就停）。总笔数默认 4000，\`paintColors\`/\`paintBlocks\` 调色稿密度，\`paintStep\` 调方向场与取样步长。回报 \`computedBy=host\`、\`paintStats\`（含 \`mode: closed-loop\`、四轮误差进出 \`rounds\`、\`meanErr\`）和 \`paintLayers\`。想看单层用 \`action=view layer="色稿-脸" rect=[x,y,w,h] zoom=2\`。显式给 \`paintStages\` 才会退回旧的 14 层五步管线，正常别传。fix 的墨迹补漏不适用于彩稿；用 \`action=check\` 做关层自检和色稿覆盖率检查。
 - \`action=fix target=90 maxRounds=3\`：只看最漏的几块自动补描，到达标或没得补就停，返回每轮数字；落在色块洞里（高光）的缺口会跳过，不会把高光涂掉。
 - \`action=fill x=… y=…\`：点一片区域就按 palette 填色（边界来自已有笔迹，也能手动给 color），不用一笔笔涂；区域里的洞（高光、瞳孔）会按轮廓嵌套挖掉不涂；
 - \`action=select rect=[x,y,w,h]\` 或 \`points=[[x,y]…]\`（套索）把落笔限制在选区里，\`clearSelection=true\` 取消；
@@ -3324,10 +3324,10 @@ export function apply(ctx, config = {}) {
         },
         paintStep: { type: "number", description: "copy style=paint: 取样与笔距的基准（像素），默认 10。越小笔触越密，但塑形/过渡层会多。" },
         maxStrokes: { type: "number", description: "copy style=paint: 总笔数上限，默认 4000。按一级暗部/二级暗部/线稿/高光/闭塞/铺光/纹理/镭射/氛围等权重分，改大就是真变多。" },
-        paintStages: { type: "string", description: "copy style=paint: 只跑其中几步，逗号分隔 base,block,blend,edge,accent,sketch,lineColor,occlusion,lightblock,texture,iridescent,atmosphere,grade（默认全跑）。例如只补轮廓 \"base,edge\"；重跑某层前先清掉旧层。" },
-        paintColors: { type: "number", description: "copy style=paint: 铺底层并成几档大色，默认 8（3~12）。中间调多给几档，脸/手/腰带才不会被并掉。" },
-        paintBlocks: { type: "number", description: "copy style=paint: 铺底初始块数，默认 120。不足 95% 覆盖率会按面积自动补，最多 400 块；白背景按四边连通域整块剔除。" },
-        paintBaseMinArea: { type: "number", description: "copy style=paint: 铺底最小色块像素，默认画布面积/6000（1080×1440 约 259）；脸、手、腰带这些中小色块要留下来。" },
+        paintStages: { type: "string", description: "copy style=paint: 走**旧五步管线**才用。给了它就不走闭环四阶段，只跑其中几步，逗号分隔 base,block,blend,edge,accent,sketch,lineColor,occlusion,lightblock,texture,iridescent,atmosphere,grade。闭环是默认路径，想看单层用 action=view layer=..." },
+        paintColors: { type: "number", description: "copy style=paint: 色稿并成几档大色，默认 12（3~16）。中间调多给几档，脸/手/腰带才不会被并掉。" },
+        paintBlocks: { type: "number", description: "copy style=paint: 色稿初始块数，默认 220。不足覆盖率会按面积自动补，最多 800 块；整块落在白背景上的色块会被剔除。" },
+        paintBaseMinArea: { type: "number", description: "copy style=paint: 色稿最小色块像素，默认画布面积/12000（1080×1440 约 130）；脸、手、腰带纹样这些中小色块要留下来。" },
         paintEdgeMinLength: { type: "number", description: "copy style=paint: 收边用色阶边界折线的最短长度，默认 24。" },
         paintEdgeMaxLines: { type: "number", description: "copy style=paint: 收边最多取几条色阶边界折线，默认 1800。" },
         paintPasses: { type: "number", description: "旧参数，已被 paintStages 取代：1 等价于 paintStages=\"base,block\"；保留兼容。" },
@@ -3934,43 +3934,72 @@ export function apply(ctx, config = {}) {
             const detect = detectRefStyle(surface);
             const style = wantStyle === "auto" ? detect.style : wantStyle;
             const copyStyle = style === "lineart" ? "lineart" : (style === "flat" ? "flat" : (style === "anime" ? "anime" : "paint"));
-            const runCopy = (more, finer) => definition.execute({
-              action: "copy",
-              style: copyStyle,
-              maxStrokes: more,
-              paintStages: args.paintStages,
-              paintStep: finer,
-              paintColors: args.paintColors,
-              paintBlocks: args.paintBlocks,
-              colors: args.colors,
-              paintPasses: args.paintPasses,
-              rect: args.rect,
-            });
+            // paint* 参数一律透传：之前这里手写枚举，漏了 paintBaseMinArea，
+            // 传进去既不报错也不生效（schema 里却写着支持），属于最难查的那类 bug。
+            // 以后加参数只改这张表。
+            const PAINT_PASSTHROUGH = [
+              "paintStages", "paintColors", "paintBlocks", "paintBaseMinArea",
+              "paintEdgeMinLength", "paintEdgeMaxLines", "paintPasses", "paintMinLum",
+            ];
+            const runCopy = (more, finer) => {
+              const passthrough = {};
+              for (const k of PAINT_PASSTHROUGH) if (args[k] !== undefined) passthrough[k] = args[k];
+              return definition.execute({
+                action: "copy",
+                style: copyStyle,
+                maxStrokes: more,
+                paintStep: finer,
+                colors: args.colors,
+                rect: args.rect,
+                ...passthrough,
+              });
+            };
             const baseStrokes = Number(args.maxStrokes) || 4000;
             const baseStep = Number(args.paintStep) || 10;
             let copied = await runCopy(baseStrokes, baseStep);
             if (!copied || copied.ok === false) {
               return { ok: false, error: (copied && copied.error) || "copy 失败", revision: docs.revision };
             }
-            // 相对墨迹覆盖率：白底 78% 的线稿，整幅 100% 画满也只有 22%
+            // 相对墨迹覆盖率：优先用 compare 算好的 inkCoveragePct（白底已经剔除），
+            // 老结果没有这个字段时再按白底占比反推
             const inkShare = Math.max(0.02, 1 - detect.whiteFrac);
-            const coverageOf = (m) => (m && m.coveragePct !== undefined && m.coveragePct !== null
-              ? Math.min(100, Math.round((Number(m.coveragePct) / inkShare) * 10) / 10)
-              : null);
+            const coverageOf = (m) => {
+              if (!m) return null;
+              if (m.inkCoveragePct !== undefined && m.inkCoveragePct !== null) return Number(m.inkCoveragePct);
+              if (m.coveragePct === undefined || m.coveragePct === null) return null;
+              return Math.min(100, Math.round((Number(m.coveragePct) / inkShare) * 10) / 10);
+            };
             let coveragePct = coverageOf(copied.metrics);
             const targetRaw = args.target === undefined ? 0 : Number(args.target);
             const target = Math.max(0, Math.min(1, targetRaw > 1 ? targetRaw / 100 : targetRaw));
             const maxRounds = Math.max(1, Math.min(5, Math.round(Number(args.maxRounds) || 3)));
+            // 收敛按**整幅**覆盖率判：相对墨迹覆盖率在高调图上几乎恒等于 100%，
+            // 拿它判达标就会报「已达标」而整幅只有 69%。
+            const fullOf = (m) => (m && m.coveragePct !== undefined && m.coveragePct !== null ? Number(m.coveragePct) : null);
+            // 可画上限用 compare 实际数出来的非白像素占比，不再用判型时估的 whiteFrac——
+            // 两套阈值（>248 vs >244）对不齐会出现「覆盖 67% 却说上限 61%」这种自相矛盾
+            const inkLimitOf = (m) => {
+              const r = m && m.rect;
+              if (m && m.refInkPixels !== undefined && r && r.w && r.h) {
+                return Math.round((m.refInkPixels / (r.w * r.h)) * 1000) / 10;
+              }
+              return Math.round(inkShare * 1000) / 10;
+            };
+            const inkLimitPct = inkLimitOf(copied.metrics); // 白底不吃笔，整幅最多到这个数
+            const wantFullPct = target * 100;
+            const aimFullPct = Math.min(wantFullPct, inkLimitPct); // 要的超过可画上限，就按上限追
+            const overAim = wantFullPct > inkLimitPct + 0.05;
             let rounds = 1;
             let fixed = null;
-            // --target 0.95：自动加笔数/缩 step，跑到达标或轮数用完
-            while (target > 0 && coveragePct !== null && coveragePct < target * 100 && rounds < maxRounds) {
+            let fullPct = fullOf(copied.metrics);
+            while (aimFullPct > 0 && fullPct !== null && fullPct < aimFullPct - 0.05 && rounds < maxRounds) {
               rounds += 1;
               const more = Math.round(baseStrokes * 1.7 ** (rounds - 1));
               const finer = Math.max(4, Math.round(baseStep * 0.85 ** (rounds - 1)));
               const rerun = await runCopy(more, finer);
               if (!rerun || rerun.ok === false) break;
               copied = rerun;
+              fullPct = fullOf(copied.metrics);
               coveragePct = coverageOf(copied.metrics);
             }
             if (target > 0 && style !== "paint" && args.autoFix !== false && coveragePct !== null && coveragePct < target * 100) {
@@ -3991,19 +4020,49 @@ export function apply(ctx, config = {}) {
                 checked = null;
               }
             }
-            const metrics = copied.metrics || null;
+            // 闭环四阶段的关键数字（mode / 补笔收敛误差 / 每轮进出）在 paintStats 里，
+            // 原来只透传 paintStats 本体，next 建议就看不出走的是哪条管线，只能瞎猜
+            const paintStats = copied.paintStats || null;
+            const metrics = {
+              ...(copied.metrics || {}),
+              ...(paintStats
+                ? { mode: paintStats.mode, meanErr: paintStats.meanErr, rounds: paintStats.rounds, roundsDetail: paintStats.rounds }
+                : {}),
+            };
             const inkCoveragePct = coveragePct;
+            if (fullPct === null && metrics && metrics.coveragePct !== undefined) fullPct = Number(metrics.coveragePct);
             const nextSteps = [];
-            if (metrics && Number(metrics.coveragePct) < 80) {
-              nextSteps.push(style === "paint"
-                ? "覆盖率偏低：paintStep 调到 8~6、maxStrokes 加到 6000~8000 再 replicate 一次"
-                : "覆盖率偏低：action=fix target=92 maxRounds=3 补漏");
+            if (fullPct !== null && fullPct < 80) {
+              // 建议跟着这一轮的实际参数走：原来无论传了什么都说「加到 6000~8000」，
+              // 用户已经给 8000 了还在劝 8000，纯属噪音。
+              const suggestStrokes = Math.min(20000, Math.max(Math.round(baseStrokes * 1.8), 6000));
+              const suggestStep = Math.max(4, Math.round(baseStep) - 2);
+              // 闭环四阶段不看 maxStrokes，覆盖靠色块密度 + 补笔轮次，别给错旋钮
+              if (metrics && metrics.mode === "closed-loop") {
+                nextSteps.push(`整幅覆盖 ${fullPct}%：闭环模式下覆盖率由色块密度决定，可试 paintBlocks=320、paintBaseMinArea=600 让色稿更细，成稿补笔会自动跟着收`);
+              } else {
+                nextSteps.push(style === "paint"
+                  ? `整幅覆盖 ${fullPct}%：本轮 maxStrokes=${baseStrokes}、paintStep=${baseStep}；再密一档可试 maxStrokes=${suggestStrokes}、paintStep=${suggestStep}`
+                  : `覆盖率偏低：action=fix target=92 maxRounds=3 补漏`);
+              }
             }
             if (checked && Array.isArray(checked.warnings)) nextSteps.push(...checked.warnings);
             const approxNames = (copied.paintLayers || []).filter((l) => l.approx).map((l) => l.name);
             if (approxNames.length) nextSteps.push(`近似层：${approxNames.join(' / ')}（程序纹理/色相镭射/氛围，不是真花纹；要纯净可用 paintStages 关掉）`);
             if (style === "paint") {
-              nextSteps.push('逐层验：action=view layer="一级暗部" rect=[x,y,w,h] zoom=2；只补某几步给 paintStages');
+              // 闭环四阶段和旧五步管线的参数是两套，别拿 maxStrokes/paintStages 去劝闭环
+              const rounds = metrics && Array.isArray(metrics.rounds) ? metrics.rounds : null;
+              if (rounds && rounds.length) {
+                const stuck = rounds.slice(-2).every((r) => r.after >= r.before - 0.02);
+                // meanErr 是 RGB 三通道绝对差之和，不冒充 ΔE，直接说原值
+                nextSteps.push(stuck
+                  ? `成稿补笔已收敛（末轮误差 ${Math.round(rounds[rounds.length - 1].after * 10) / 10}，再跑不降）：要更细只能让色稿分得更碎，调 paintBlocks=320、paintBaseMinArea=600 后重跑`
+                  : `成稿补笔还有余量（误差 ${Math.round(rounds[0].before * 10) / 10} → ${Math.round(rounds[rounds.length - 1].after * 10) / 10}），可再跑一次让补笔从当前画面接着收`);
+                const flatLayer = (copied.paintLayers || []).find((l) => /脸/.test(l.name || '')) || (copied.paintLayers || []).find((l) => /色稿/.test(l.name || ''));
+                if (flatLayer) nextSteps.push(`逐层验：action=view layer="${flatLayer.name}" rect=[x,y,w,h] zoom=2`);
+              } else {
+                nextSteps.push('逐层验：action=view layer="一级暗部" rect=[x,y,w,h] zoom=2；只补某几步给 paintStages');
+              }
             }
             return {
               ok: true,
@@ -4019,19 +4078,23 @@ export function apply(ctx, config = {}) {
               inkCoveragePct,
               convergence: target > 0
                 ? {
-                  target, rounds, inkCoveragePct,
-                  // 整幅覆盖率一定会被白底稀释：白底 25% 的图，非白区全画满也只有 75%。
-                  // 两个数一起给，避免「报达标但整幅只有 75%」这种看起来像骗人的情况。
-                  fullCoveragePct: metrics && metrics.coveragePct !== undefined ? metrics.coveragePct : null,
+                  target: Math.round(wantFullPct) / 100,
+                  // 白底不落笔，整幅覆盖率的天花板就是非白区占比；目标高过它就按上限追，
+                  // 并在 overAim 里认账，不再用「相对墨迹 100%」假装达标
+                  aimFullPct: Math.round(aimFullPct * 10) / 10,
+                  rounds,
+                  inkCoveragePct,
+                  fullCoveragePct: fullPct,
                   blankPct: Math.round((1 - inkShare) * 1000) / 10,
-                  reached: inkCoveragePct !== null && inkCoveragePct >= target * 100,
+                  overAim,
+                  reached: fullPct !== null && fullPct >= aimFullPct - 0.05,
                 }
                 : null,
               check: checked ? { baseCoveragePct: checked.baseCoveragePct, warnings: checked.warnings || [] } : null,
               fixed,
               ms: Date.now() - started,
               next: nextSteps,
-              hint: `一条命令完成复刻（${style}${wantStyle === "auto" ? "，自动判型" : ""}）：${(copied.created || []).length} 个图层、${docs.summary().strokes} 笔${metrics ? `，覆盖率 ${metrics.coveragePct}%` : ""}${target > 0 ? `，相对墨迹 ${inkCoveragePct}%（目标 ${Math.round(target * 100)}%，${rounds} 轮）` : ""}。参考图留在最底层的图片层里，可 locked=true 钉住；不满意就调 paintStep / maxStrokes 或给 target 重跑。`,
+              hint: `一条命令完成复刻（${style}${wantStyle === "auto" ? "，自动判型" : ""}）：${(copied.created || []).length} 个图层、${docs.summary().strokes} 笔${fullPct !== null ? `，整幅覆盖 ${fullPct}%` : ""}${target > 0 ? `（目标 ${Math.round(wantFullPct)}%${overAim ? `，超过可画上限 ${inkLimitPct}%，本图白底 ${Math.round((1 - inkShare) * 1000) / 10}% 不吃笔，按 ${Math.round(aimFullPct * 10) / 10}% 追` : ""}，${rounds} 轮）` : ""}。参考图留在最底层的图片层里，可 locked=true 钉住；不满意就调 paintStep / maxStrokes 或给 target 重跑。`,
             };
           }
           case "copy": {
@@ -4113,7 +4176,10 @@ export function apply(ctx, config = {}) {
                     : [{ key: "all", name: "", fills: stage.fills || [], outlines: stage.outlines || [] }];
                   for (const part of parts) {
                     if (!Array.isArray(part.fills) || part.fills.length === 0) continue;
-                    const layerName = part.key === "all" ? "固有色平铺" : `固有色-${part.name}`;
+                    // 闭环四阶段的色稿层自带名字（色稿-脸 / 色稿-头发…），别被硬编码盖掉
+                    const layerName = part.key === "all"
+                      ? (stage.name || "固有色平铺")
+                      : `固有色-${part.name}`;
                     const layer = pickStageLayer(stage, layerName);
                     await appendInChunks(
                       part.fills.map((f) => ({ mode: "fill", color: f.color, size: 1, opacity: 1, points: f.points, holes: f.holes || [] })),
@@ -4306,7 +4372,8 @@ export function apply(ctx, config = {}) {
           case "fix": {
             // paint 全栈画布的「缺口」是彩稿覆盖/色差，不是墨迹漏描；
             // 用 trace 往 5 层里补黑线只会画脏，直接让调用方去重跑对应层。
-            if (args.layer === undefined && docs.doc.layers.some((l) => /^(固有色|一级暗部|二级暗部|精线稿|高光|线稿上色|闭塞线|铺光大关系|材质纹理|镭射反光|氛围光效|调色调整)/.test(l.name))) {
+            // 闭环四阶段的层名是「草稿 / 色稿-* / 线稿 / 成稿-*」，同样要挡住
+            if (args.layer === undefined && docs.doc.layers.some((l) => /^(固有色|色稿|一级暗部|二级暗部|精线稿|线稿上色|闭塞线|铺光大关系|材质纹理|镭射反光|氛围光效|调色调整|草稿|线稿|成稿)/.test(l.name))) {
               return {
                 ok: false,
                 revision: docs.revision,

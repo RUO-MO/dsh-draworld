@@ -68,12 +68,26 @@ console.log('metrics:', JSON.stringify({ coveragePct: copied.metrics && copied.m
 if (!copied.ok) throw new Error(copied.error);
 assertLossless(copied, 'copy');
 if (copied.computedBy !== 'host') throw new Error('computedBy 不是 host');
-if (!copied.paintLayers || copied.paintLayers.length < 14) throw new Error(`层数不够：${copied.paintLayers && copied.paintLayers.length}`);
-for (const role of ['base', 'line', 'shadow1', 'shadow2', 'highlight', 'sketch', 'lineColor', 'occlusion', 'lightblock', 'texture', 'iridescent', 'atmosphere', 'grade']) {
-  if (!copied.paintLayers.some((l) => l.role === role)) throw new Error(`缺 role：${role}`);
-}
-for (const name of ['固有色-脸', '固有色-头发', '固有色-上装', '固有色-下装', '固有色-手', '固有色-道具']) {
-  if (!copied.paintLayers.some((l) => l.name === name)) throw new Error(`缺 06 部件：${name}`);
+// 闭环四阶段：草稿 → 色稿-*（按部件拆）→ 线稿 → 成稿-*（多轮补笔）
+const closedMode = copied.paintStats && copied.paintStats.mode === 'closed-loop';
+if (closedMode) {
+  if (!copied.paintLayers || copied.paintLayers.length < 7) throw new Error(`闭环层数不够：${copied.paintLayers && copied.paintLayers.length}`);
+  const seq = copied.paintLayers.map((l) => l.name);
+  const at = (n) => seq.findIndex((x) => x === n);
+  if (at('草稿') !== 0) throw new Error('闭环第一层必须是草稿');
+  if (at('线稿') < 0 || at('成稿-收形') < 0) throw new Error('闭环缺线稿/成稿阶段');
+  if (!(at('草稿') < at('线稿') && at('线稿') < at('成稿-收形'))) throw new Error(`闭环顺序不对：${seq.join(' → ')}`);
+  if (!copied.paintLayers.some((l) => l.kind === 'fill')) throw new Error('闭环缺色稿色块');
+  if (!(copied.metrics.meanColorDiff !== undefined)) throw new Error('闭环缺色差指标');
+  console.log('闭环阶段顺序:', seq.join(' → '));
+} else {
+  if (!copied.paintLayers || copied.paintLayers.length < 14) throw new Error(`层数不够：${copied.paintLayers && copied.paintLayers.length}`);
+  for (const role of ['base', 'line', 'shadow1', 'shadow2', 'highlight', 'sketch', 'lineColor', 'occlusion', 'lightblock', 'texture', 'iridescent', 'atmosphere', 'grade']) {
+    if (!copied.paintLayers.some((l) => l.role === role)) throw new Error(`缺 role：${role}`);
+  }
+  for (const name of ['固有色-脸', '固有色-头发', '固有色-上装', '固有色-下装', '固有色-手', '固有色-道具']) {
+    if (!copied.paintLayers.some((l) => l.name === name)) throw new Error(`缺 06 部件：${name}`);
+  }
 }
 if (copied.metrics.meanColorDiff > 34) throw new Error(`06 色差没降下来：${copied.metrics.meanColorDiff}`);
 
