@@ -11,7 +11,7 @@
 - 两个入口：左栏「画界」整页画板，或右栏一个边聊边画的画布标签页，共用同一份画布。
 - 32 支参数化笔刷、8 个分类、13 种落笔方式，笔笔有压感。
 - 图层：缩略图、显隐、不透明度、正片叠底、真擦除（擦成透明，露出下层）。
-- 模型侧一个 `paint_canvas` 工具，13 个动作覆盖画、改、看、导出、新建。
+- 模型侧一个 `paint_canvas` 工具，23 个动作覆盖画、改、看、导出、新建。
 - **按会话绑定**：只有打开过画界的会话才拿得到画布工具，别的会话不会被画布协议带偏。
 
 ## 安装
@@ -160,13 +160,13 @@ https://github.com/RUO-MO/dsh-draworld
 
 ## 模型接口
 
-`paint_canvas` 一个工具，`action` 22 个：
+`paint_canvas` 一个工具，`action` 23 个：
 
 | 动作 | 说明 |
 |---|---|
 | `doc` | 看尺寸、图层、笔迹数、颜色、内容范围、版本；图层带 `image` 就是图片层 |
-| `copy` | **一键复刻**：`style=lineart/flat/anime/paint`。lineart/flat/anime 走「抽轮廓 + 区域配色」，建「色块 / 线稿」两层，并顺带跑 compare 返回覆盖率；`colors`、`minFill` 可调；`mode` 不传则自动判断参考图是线稿还是照片（回报 `mode`、`inkRatio`）；描线默认做**三次贝塞尔拟合**（`fit=false` 退回磨圆 `smooth=0~3`）；每根线按量出来的**原线宽**落笔，`splitLines=true` 再把粗细分到「线稿 / 粗线」两层。<br>**`style=paint`（0.1.40 起，厚涂/渐变/火焰这种没有闭合边界的图用它）**：不描轮廓，改成笔触铺色——先按大网格把整幅铺一遍（保证不留白），再只在局部对比强的地方（脸、手、褶皱、火焰边缘）补细笔；颜色取该格均色、笔触方向沿等色线、笔宽盖住格子对角线、不透明度随对比度走。默认 8000 笔出结构，`maxStrokes=12000` 接近成图质感（上限 20000）；`paintStep` 控细节网格、`paintPasses=1` 只粗铺先看大关系；默认**不叠线稿**（厚涂图硬描会拖出大黑斜线），要叠给 `lineart=true`；`paintBrush` 可选笔刷。返回 `paint`（笔数）、`paintStats`（step/coarse/cells/skippedBg/capped） |
-| `posterize` | **彩图复刻成图（0.1.40 起）**：先 k-means 量化成 `colors` 档（2~12，默认 8），再把每一色的连通区按 marching squares 轮廓各自落成一块可编辑填色（大块先垫、小块压上；细长条不过滤，避免交界白缝），建「色块」层；`lines=true` 顺手把色块边界描成「线稿」层。**彩稿用这个，别用 `copy`**——`copy` 的墨迹阈值会把黑袍当一整块墨，只出 160 根长线。`minArea`（默认面积/4000）、`maxFills`（默认 1600）、`tolerance`、`colors` 可调 |
+| `copy` | **一键复刻**：`style=lineart/flat/anime/paint`。lineart/flat/anime 走「抽轮廓 + 区域配色」，建「色块 / 线稿」两层，并顺带跑 compare 返回覆盖率；`colors`、`minFill` 可调；`mode` 不传则自动判断参考图是线稿还是照片（回报 `mode`、`inkRatio`）；描线默认做**三次贝塞尔拟合**（`fit=false` 退回磨圆 `smooth=0~3`）；每根线按量出来的**原线宽**落笔，`splitLines=true` 再把粗细分到「线稿 / 粗线」两层。<br>**`style=paint`（0.1.42 起是画师五步，不再按网格采样）**：① **铺底**——k-means 并成 `paintColors`（默认 6）档大色，用 `paintBlocks`（默认 18）个**大色块 fill** 铺满剪影（十几个多边形，不是几千笔）；② **塑形**——按**结构张量**方向场铺中大笔，顺形体走向、跨 2~4 格、宽而半透明；③ **过渡**——只在明暗交界补中间色，冷暖两色从原图采、隔格交替；④ **收边**——色阶边界落短硬笔（两侧色差小的渐变接缝不描）；⑤ **点睛**——最亮、对比最强处点小高光。默认建「铺底 / 塑形 / 过渡 / 收边 / 点睛」**5 层**，每层可单独显隐，也可用 `paintStages="base,edge"` 只重跑某几步；总笔数默认 3000（要的是几百笔的笔法，不是 12000 笔的点彩），`paintStep` 默认 10，`paintMinLum` 调白底阈值。paint 固定走**宿主侧**引擎（有面板也一样），回报 `computedBy:"host"`、`paintLayers`、`paintStats` |
+| `posterize` | **彩图复刻成图**：先 k-means 量化成 `colors` 档（2~12，默认 8），再把每一色的连通区按 marching squares 轮廓各自落成一块可编辑填色（大块先垫、小块压上；细长条不过滤，避免交界白缝），建「色块」层；`lines=true` 顺手把色块边界描成「线稿」层。**彩稿用这个，别用 `copy`**——`copy` 的墨迹阈值会把黑袍当一整块墨，只出 160 根长线。`minArea`（默认面积/4000）、`maxFills`（默认 1600）、`tolerance`、`colors` 可调。**0.1.42 起固定走宿主侧**（面板开着也能用，不再报「未知像素任务」） |
 | `fix` | **自动补漏**：只看 compare 的 `topGaps` 重描最漏的几块，`target=90`、`maxRounds=3`，达标或没得补就停，返回每轮数字；落在色块洞里（高光）的缺口会跳过（`skippedHoles`） |
 | `fill` | **点一下填色**：`x`、`y` 是区域内的种子点，边界取现有笔迹，颜色默认取参考图该点并映射到主色；`color`、`rect`、`fillLayer` 可调；区域里的洞按轮廓嵌套自动挖掉（`evenodd` 填充） |
 | `select` | 选区：`rect=[x,y,w,h]` 或 `points`（套索），之后落笔只保留选区内的点（越界会切段）；`clearSelection=true` 取消 |
@@ -186,13 +186,23 @@ https://github.com/RUO-MO/dsh-draworld
 | `undo` / `redo` | 按全局顺序撤/恢复最近 N 笔 |
 | `clear` | 清空整幅；带 `layer` 只清那层（`all`/`*` 等同整幅） |
 
-**复刻一张图**的闭环：彩稿分两种走法——平涂/线色分明的走 `posterize`（色阶分区铺色 ± 边界线稿）；厚涂、渐变、火焰、毛发这种没有闭合边界的走 `copy style=paint`（笔触铺色，`maxStrokes=12000` 要质感）；纯线稿走 `copy`/`trace` → 再 `fix` 补漏；想手工精修再按 `ref` 看细节 → `palette` 定配色 → `trace` 抽轮廓 → `pick` 确认某点在不在线上 → `draw`（长线用 `batches`）→ `view layer=… rect=… zoom=2` 看自己那块 → `compare` 看差多少（`coveragePct` 往 90+ 推、`extraPct` 压下去）→ 收尾前 `snapshot` 兜底。整段流程与协议文本都写进了会话提示词，模型看得到。
+**复刻一张图**的闭环：彩稿分两种走法——平涂/线色分明的走 `posterize`（色阶分区铺色 ± 边界线稿）；厚涂、渐变、火焰、毛发这种没有闭合边界的走 `copy style=paint`（五步铺色，默认 5 层、约 1000 笔）；纯线稿走 `copy`/`trace` → 再 `fix` 补漏；想手工精修再按 `ref` 看细节 → `palette` 定配色 → `trace` 抽轮廓 → `pick` 确认某点在不在线上 → `draw`（长线用 `batches`）→ `view layer=… rect=… zoom=2` 看自己那块 → `compare` 看差多少（`coveragePct` 往 90+ 推、`extraPct` 压下去）→ 收尾前 `snapshot` 兜底。整段流程与协议文本都写进了会话提示词，模型看得到。
 
-**`style=paint` 复刻出来的样子**（1080×1440 彩稿 → 12000 笔触，全矢量可编辑，无图片层）：
+**`style=paint` 五步复刻出来的样子**（1080×1440 彩稿 → 铺底/塑形/过渡/收边/点睛 5 层，约 1000 笔，全矢量可编辑，无图片层；笔画是按收笔预览渲染的近似）：
 
 ![笔触复刻](docs/assets/paint-replica.png)
 
-**大批落笔能边画边看（0.1.40 起）**：`copy` / `draw batches` 不再一次性把几千笔塞进文档末尾才刷新，而是每 120 笔一块写进去、中间让出事件循环，同时 `state.painting = {layer, done, total}` 通过 `GET /canvas-api/doc` 的 `painting` 字段给面板。侧边标签页的进度条（左上角 ✎ 层名 + `1200/8000`）就是读这个字段，停顿和「卡住不动」能一眼分清。
+| 层 | 做什么 | 主要参数 |
+|---|---|---|
+| 铺底 | k-means 大色区 + 大色块 `fill` 铺满剪影（十几个多边形，不是几千笔） | `paintColors`（色区数，默认 6）、`paintBlocks`（块数，默认 18）、`paintBaseMinArea` |
+| 塑形 | 沿**结构张量**方向场铺中大笔：顺形体走向、跨 2~4 格、宽而半透明 | `paintStep`（笔距基准，默认 10）、`maxStrokes`（总预算，默认 3000） |
+| 过渡 | 只在明暗交界补中间色，冷暖两色从原图采、隔格交替 | 同上 |
+| 收边 | 色阶边界落短硬笔；两侧色差太小（只是渐变接缝）不描 | `paintEdgeMinLength`、`paintEdgeMaxLines` |
+| 点睛 | 只在最亮、对比最强处点小高光，笔数最少 | 总预算的 5% |
+
+五步各成一层，可单独显隐；`paintStages="base,edge"` 只跑其中两步（同名层会先清空再落，不会越叠越厚）。方向场是结构张量 `J=[Ix²,IxIy;IxIy,Iy²]` 平滑后取主轴再旋 90°——张量主轴在边缘处垂直于边缘，旋转后正好沿形体/等色线，所以不会在明暗交界处横着甩笔。
+
+**大批落笔能边画边看（0.1.40 起）**：`copy` / `draw batches` 不再一次性把几千笔塞进文档末尾才刷新，而是每 120 笔一块写进去、中间让出事件循环，同时 `state.painting = {layer, done, total}` 通过 `GET /canvas-api/doc` 的 `painting` 字段给面板。侧边标签页的进度条（左上角 ✎ 层名 + `800/3000`）就是读这个字段，停顿和「卡住不动」能一眼分清。
 
 **改局部别糊整幅**：先 `select` 框住范围（`rect` 或套索 `points`），再 `draw` / `fill`，越界点会被裁掉；改完 `select clearSelection=true`。选区存在 `doc.json` 的 `selection` 字段里，会跟着文档走。
 
@@ -200,7 +210,9 @@ https://github.com/RUO-MO/dsh-draworld
 
 - **前端**：浏览器早就把参考图解码进 `<canvas>` 了，最快。宿主把任务塞队列，前端 500ms 轮询 `/canvas-api/jobs` 取走（0.1.40 起由 700ms 缩短），算完 POST `/canvas-api/job`，宿主落盘成 PNG 或转成折线/数值交给模型。
 - **宿主侧（0.1.35 起）**：面板没开（`/jobs` 2.5 秒没人来取）时，宿主自己算——`pixels.js` 是纯 JS 的 PNG 解码/编码（8bit，colorType 0/2/4/6，不支持调色板/隔行/16bit）+ 光栅化 + marching squares / Zhang-Suen 骨架 / RDP / Chaikin / 三次贝塞尔，`pixelops.js` 跑 crop / ref / pick / palette / trace / copy / fill / compare。所以「不开界面也能 `copy` → `fix`」这条已经通了，不再 5 秒超时。非 PNG 参考图（JPEG 等）会用 PowerShell 的 `System.Drawing` 转一次临时 PNG 再读。
-- 宿主算不出来才回落到队列，超时默认 5 秒（`trace`/`copy`/`fill`/`compare`/`palette` 这类整幅重活 30 秒，`heavyTimeout` 可调）、话术直说「宿主侧没算成、面板也没接任务」。不想让宿主插手、只走浏览器：插件配置写 `headless: false`（也可 `POST /canvas-api/config {"headless": false}` 临时切）。
+- **宿主算不出来才回落到队列**，超时默认 5 秒（`trace`/`copy`/`fill`/`compare`/`palette` 这类整幅重活 30 秒，`heavyTimeout` 可调）、话术直说「宿主侧没算成、面板也没接任务」。不想让宿主插手、只走浏览器：插件配置写 `headless: false`（也可 `POST /canvas-api/config {"headless": false}` 临时切）。
+- **`paint` / `posterize` 只保留一份实现（0.1.42 起）**：五步 paint 管线、posterize 色阶分区都只在宿主 `pixelops.js` 里，有面板也固定走宿主——不再出现「有面板出 160 根乱线、没面板才画对」的两套结果。工具回报里 `computedBy` 会写 `host` 或 `panel`；`copy` / `trace` 这些仍自动择一，想强制宿主排查就给 `forceHeadless=true`。
+- **工具这一轮还没挂上时也能算**：`POST /canvas-api/pixel {kind:"copy", params:{style:"paint", …}}` 直接调宿主像素引擎，返回 `paintStages`（每步的笔迹/色块），再按层 `POST /canvas-api/stroke` 落画布——不用再自己写 Node 脚本 import `pixelops.js`。`/stroke` 现在也认 `mode:"fill"` 与 `holes`，铺底的大色块能直接推。
 - **`trace` 带调参反馈（0.1.39 起）**：返回体里多了 `stats` —— `inkRatio`（墨迹占比，判断阈值是不是把阴影也吃进来了）、`widthAvg/Min/Max`（量出来的线宽，拿来设笔刷 size）、`pointsPerLine`（重采样疏密，对应 `fitStep`/`step`）、`droppedPct`（被 `minLength` 丢掉的短段比例）。调 `threshold`/`tolerance`/`fitStep` 时看这几个数，不用只靠肉眼比成品。
 - **画的过程能看见了（0.1.40 起）**：前端 tick 里发现「最上层追加了普通笔迹、其他层没变」就直接 paintStroke 补画那一笔（paintAppended），不再整幅 enderDoc 重绘；轮询 500ms。模型一批 300 笔过去，画布是逐笔长出来的，跳变间隔从 0.7 秒缩到半秒。
 - **图片类型按内容判**：`import` 不看扩展名，读魔数认 PNG / JPEG / WebP / GIF，缓存名统一是 `img-<stamp>-<rand>.<真扩展名>`；`ref` 遇到非 PNG 会先转一份 `views/ref-…-<mtime>.png` 再交给 `read_image`（同一文件按 mtime 复用，原文件保留不动）。
@@ -230,6 +242,7 @@ POST /canvas-api/attach         把画布工具绑到会话（body: sessionId, v
 POST /canvas-api/detach         解绑（15 秒宽限）
 GET  /canvas-api/jobs           前端取像素任务（crop / ref / pick / compare / palette）
 POST /canvas-api/job            前端回传任务结果（body: id, result）
+POST /canvas-api/pixel          直接跑宿主像素引擎（body: kind, params），返回结果、不落画布
 GET  /canvas-api/update         版本自检（`?force=1` 立刻查一次）
 GET  /canvas-api/endpoint       当前端点（origin/port/pid/version/dataDir），也落盘成 `<数据目录>/endpoint.json`
 GET  /canvas-api/image/<file>   取素材原字节
@@ -253,7 +266,10 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 
 ## 版本与发布
 
+**0.1.42**：`copy style=paint` 从「网格采样铺短线」改成画师五步管线（铺底/塑形/过渡/收边/点睛，5 层）；`paint` 与 `posterize` 只保留宿主一份实现（面板开着也走宿主）；工具回报加 `computedBy` / `paintLayers`，`/canvas-api/pixel` 可在工具没挂上时直接调宿主引擎；工具出口统一做无损 JSON 清洗（修 `view`/`doc` 的 `-0` 报错）；`/stroke` 支持 `mode:"fill"` 与 `holes`。
+
 - 升号：`node tools/bump-version.mjs`（`--dry` 只打印）
+- 回归：`node tools/tool-smoke.mjs`（假 ctx 跑 new → copy paint → posterize → doc/view，并断言返回体是无损 JSON）；`node tools/paint-lab.mjs` + `python tools/render_lab.py` 生成五步带收笔预览，改笔法时看这个。
 - 常驻监听：`node tools/watch-version.mjs`，盯 `index.js`、`client.js`、`README.md`、`icon.svg`、`cordis.patch.yml`、`locale/`，停手 8 秒补丁号 +1
 - 发布：改完版本 → `git commit` → 打 tag → `gh release create v<version>`，再 `gh release upload <tag> <zip>`（本机 gh 不支持 `--attach`）
 - zip 用 `git archive --format=zip --prefix=dsh-draworld/ -o <zip> <tag>` 生成，仓库 Release 里的 zip 就是可安装的完整插件
@@ -267,7 +283,7 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 - 选区只有矩形与套索，没有魔棒；选区没有可视化的虚线框（只生效在落笔裁切上），`fill` 的边界也只认笔迹、不认选区。
 - 混合模式只有 `normal` 与 `multiply`；滤镜、液化、透视变形属于像素管线，暂不做。
 - 图层不能拖动排序、合并、复制，也不能双击改名。
-- `view` / `ref` / `pick` / `compare` / `palette` / `copy` / `fix` / `fill` / `trace` 在没有界面时由宿主侧算（0.1.35 起），结果与面板渲染会有细微差异（笔刷边缘、抗锯齿），量线宽、覆盖率这类指标仍然可信。
+- `view` / `ref` / `pick` / `compare` / `palette` / `trace` / `fill` 在没有界面时由宿主侧算，结果与面板渲染会有细微差异（笔刷边缘、抗锯齿）；`copy` / `fix` 自动择一，`copy style=paint` 与 `posterize` **固定宿主**（0.1.42 起）。量线宽、覆盖率这类指标仍然可信。
 - `fill` 会按轮廓嵌套挖洞（区域里的高光、瞳孔不会被涂掉），但只在同一片连通区域里生效；种子点落在连通整片背景时会直接拒绝，提示你先有线稿或缩小 `rect`。
 - `copy` 的自动判断看墨迹占比：线稿（占比 <13%）走中心线，照片走得边界；整幅偏灰、扫描发白时可能判成照片，此时显式传 `mode="center"` 更稳。
 - `copy` 的色块也按轮廓嵌套挖洞；洞的判定是「被最小的更大闭合轮廓包住」，所以线断开、区域没闭合的地方不会被当成洞。
@@ -276,5 +292,5 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 - 宿主侧只吃 8bit PNG（不带调色板、不隔行、不是 16bit）；JPEG／WebP 会先转临时 PNG 再读，转出来的尺寸与原图一致，但色彩按系统解码器的默认色彩空间算。
 - 线宽沿法线量、上限 16px：极粗的块面会被量宽，此时给 `size` 或用 `splitLines` 把它单独分到「粗线」层。
 - `trace` 抽的是「墨迹边界」不是中心线：线很粗或图很糊时，描出来会略微偏外；`tolerance` 给到 2~4 通常能压成一条线。
-- 会话绑定对「打开画界之后」的请求生效；打开前发出的那一步还看不到 `paint_canvas`。
+- 会话绑定对「打开画界之后」的请求生效；attach 成功的那一轮如果看不到 `paint_canvas`，它会在**下一轮**工具表里出现（运行中的 agent 不会动态长出新工具），这一轮可以先用 `/canvas-api/*` 顶着。`POST /attach` 的回报里带 `note` 说明。
 - 界面代码改动后需要刷新一次页面才会生效；宿主代码改动需要停用再启用插件。

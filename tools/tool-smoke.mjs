@@ -1,0 +1,104 @@
+// 工具层冒烟：用假的 cordis ctx 把 paint_canvas 注册出来，实际跑 new → copy paint → view/doc。
+// 验证：五步各成一层、computedBy=host、返回体是「无损 JSON」（没有 -0/NaN/undefined）。
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { apply } from '../index.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const dir = path.join(here, '.smoke-canvas');
+fs.rmSync(dir, { recursive: true, force: true });
+fs.mkdirSync(path.join(dir, 'images'), { recursive: true });
+
+let definition = null;
+const toolService = {
+  register(def) {
+    definition = def;
+    return () => {};
+  },
+};
+const promptService = { section: () => () => {} };
+const services = {
+  tools: toolService,
+  systemPrompt: promptService,
+  agents: { get: () => null, list: () => [] },
+  webServer: null,
+};
+const ctx = {
+  get: (name) => services[name] || null,
+  on: () => () => {},
+};
+const dispose = apply(ctx, { dir, toolScope: 'global', updateCheck: false });
+if (!definition) throw new Error('工具没注册上');
+
+function assertLossless(value, at = 'value') {
+  if (value === null) return;
+  const t = typeof value;
+  if (t === 'number') {
+    if (!Number.isFinite(value) || Object.is(value, -0)) throw new Error(`${at} 不是无损数字：${value}`);
+    return;
+  }
+  if (t === 'string' || t === 'boolean') return;
+  if (t === 'undefined') throw new Error(`${at} 是 undefined`);
+  if (t !== 'object') throw new Error(`${at} 是 ${t}`);
+  if (Array.isArray(value)) {
+    value.forEach((v, i) => assertLossless(v, `${at}[${i}]`));
+    return;
+  }
+  if (Object.getPrototypeOf(value) !== Object.prototype) throw new Error(`${at} 不是普通对象`);
+  for (const k of Object.keys(value)) assertLossless(value[k], `${at}.${k}`);
+}
+
+const ref = path.resolve(process.cwd(), process.argv[2] || '参考图-炎帝.png');
+const t0 = Date.now();
+const made = await definition.execute({ action: 'new', path: ref });
+if (!made.ok) throw new Error(`new 失败：${made.error}`);
+console.log('new:', made.width, made.height, made.layers.map((l) => l.kind + ':' + l.name).join(', '));
+
+const copied = await definition.execute({
+  action: 'copy',
+  style: 'paint',
+  paintStep: 10,
+  maxStrokes: 3000,
+});
+console.log('copy:', copied.ok, 'computedBy', copied.computedBy, 'ms', Date.now() - t0);
+console.log('created:', JSON.stringify(copied.paintLayers));
+console.log('paintStats:', JSON.stringify(copied.paintStats && copied.paintStats.stages));
+if (!copied.ok) throw new Error(copied.error);
+assertLossless(copied, 'copy');
+if (copied.computedBy !== 'host') throw new Error('computedBy 不是 host');
+if (!copied.paintLayers || copied.paintLayers.length !== 5) throw new Error('不是 5 层');
+
+const viewed = await definition.execute({ action: 'view' });
+assertLossless(viewed, 'view');
+console.log('view:', viewed.ok, 'layers', viewed.layersSummary.length, 'preview', Boolean(viewed.preview));
+
+// 只跑两步：五步开关生效
+const partial = await definition.execute({ action: 'copy', style: 'paint', paintStages: 'base,accent', maxStrokes: 1000 });
+assertLossless(partial, 'partial');
+console.log('paintStages=base,accent →', JSON.stringify(partial.paintLayers));
+if (!partial.paintLayers || partial.paintLayers.length !== 2) throw new Error('paintStages 没生效');
+
+// posterize 在面板路径下不再报「未知像素任务」：固定走宿主
+const post = await definition.execute({ action: 'posterize', colors: 6, maxFills: 200 });
+assertLossless(post, 'posterize');
+console.log('posterize:', post.ok, 'computedBy', post.computedBy, 'created', JSON.stringify(post.created));
+if (!post.ok) throw new Error(post.error);
+
+const doc = await definition.execute({ action: 'doc' });
+assertLossless(doc, 'doc');
+console.log('doc:', doc.ok, 'strokes', doc.strokes, 'layers', doc.layers.map((l) => l.name).join(' / '));
+console.log('layers detail:', JSON.stringify(doc.layers.map((l) => ({ name: l.name, strokes: l.strokes, bbox: l.bbox }))));
+
+// -0 回归：x=0、size=1 的一笔会让 bounds 的 minX=-0.5 → Math.round 得 -0。
+// 工具出口必须洗成 0，否则 DSH 会以「value is not lossless JSON」拒掉整次 doc/view。
+await definition.execute({ action: 'new', width: 100, height: 100 });
+const drawn = await definition.execute({ action: 'draw', layer: '回归', points: [[0, 20], [20, 20]], size: 1 });
+assertLossless(drawn, 'draw');
+const doc2 = await definition.execute({ action: 'doc' });
+assertLossless(doc2, 'doc2');
+if (doc2.bounds.x !== 0) throw new Error(`-0 没洗掉：bounds.x=${doc2.bounds.x}`);
+console.log('minus-zero guard: bounds', JSON.stringify(doc2.bounds));
+
+dispose();
+process.exit(0);

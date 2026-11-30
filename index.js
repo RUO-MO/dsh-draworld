@@ -252,7 +252,7 @@ const PROTOCOL = `你可以用 \`paint_canvas\` 在界面里的一块真画布�
 
 **最省事的复刻就两条命令**（不需要自己估坐标、算配色、找缺口）：
 - \`action=copy style=anime\`（或 lineart / flat / paint）：自动抽轮廓、按区域配主色、建「色块 / 线稿」两层，描线默认走三次贝塞尔拟合（长弧一条曲线走完，比磨圆更像手画），每根线按量出来的原线宽落笔，并顺带跑一次 compare，直接给出覆盖率；要粗细分层加 \`splitLines=true\`；
-  \`style=paint\` 是另一条路：不描闭合轮廓，先按大网格把整幅铺一遍色、再只在对比强的地方（脸、手、褶皱、火焰边缘）补细笔，颜色取局部均色、方向沿等色线——厚涂/渐变/火焰这类没有闭合边界的图用这个。默认 8000 笔出结构，\`maxStrokes=12000\` 才接近成图质感；默认不叠线稿（厚涂图没有清晰墨线，硬描会拖出大黑斜线），要叠给 \`lineart=true\`。
+  \`style=paint\` 是另一条路（0.1.42 起是**画师五步**，不是网格点彩）：① 铺底——k-means 并成 4~6 个大色区，用十几个**大色块 fill** 铺满剪影；② 塑形——沿**结构张量方向场**铺中大笔，顺形体走向、跨 2~4 格、宽而半透明；③ 过渡——只在明暗交界补中间色，冷暖两色从原图采；④ 收边——色阶边界落短硬笔；⑤ 点睛——最亮的几个点落小高光。默认建「铺底/塑形/过渡/收边/点睛」**5 层**，可单独显隐、单独重跑；总笔数默认 3000，要的是几百笔的笔法而不是几千笔的马赛克。\`paintStages="base,edge"\` 只跑其中几步；\`paintColors\` / \`paintBlocks\` 调铺底的色区数，\`paintStep\` 调笔距（默认 10）。paint 固定走宿主侧引擎（有面板也一样），回报里 \`computedBy\` 会写 host。
 - \`action=fix target=90 maxRounds=3\`：只看最漏的几块自动补描，到达标或没得补就停，返回每轮数字；落在色块洞里（高光）的缺口会跳过，不会把高光涂掉。
 - \`action=fill x=… y=…\`：点一片区域就按 palette 填色（边界来自已有笔迹，也能手动给 color），不用一笔笔涂；区域里的洞（高光、瞳孔）会按轮廓嵌套挖掉不涂；
 - \`action=select rect=[x,y,w,h]\` 或 \`points=[[x,y]…]\`（套索）把落笔限制在选区里，\`clearSelection=true\` 取消；
@@ -269,6 +269,8 @@ const PROTOCOL = `你可以用 \`paint_canvas\` 在界面里的一块真画布�
 - \`action=compare\` → 差分图（品红=参考有而你没画，青=你画多了）+ 数值（\`coveragePct\`、\`extraPct\`、\`meanColorDiff\`、\`topGaps\` 最漏的几块）。\`coveragePct\` 往 90+ 推，\`extraPct\` 压下去，就是收敛。
 - 一笔要多处对称就用 \`mirror="x"\` 或 \`"y"\`；一次补很多笔用 \`batches=[…]\`。
 - 大面积改写前先 \`action=snapshot label="上色前"\`，画崩了 \`action=restore\` 整幅回退（比逐笔 undo 干净）。
+
+**像素任务走哪条路**：裁切/取色/差分/主色/描线这些会在「浏览器面板」和「宿主 pixelops.js」之间自动选；\`copy style=paint\` 与 \`posterize\` 固定走宿主（两边只保留一份实现，避免结果不一致）。回报里的 \`computedBy\` 写 \`host\` 或 \`panel\`；想强制宿主排查就给 \`forceHeadless=true\`。宿主侧需要画布上有**图片层**当参考图，别把参考层删了。
 
 用户也可能同时在画布上画，所以落笔前先 doc 看一眼版本，必要时以最新内容为准。`;
 
@@ -1110,6 +1112,45 @@ function mirrorPoints(points, axis, width, height) {
   });
 }
 
+/**
+ * 工具返回值必须是「无损 JSON」：DSH 会拒绝 undefined、NaN/Infinity、-0、类实例。
+ * 画布坐标用 Math.round 时，-0.4 会变成 -0（JSON.stringify 又写成 0），
+ * 于是 action=doc/view 这种纯读动作也会报「value is not lossless JSON」。
+ * 这里在工具出口统一洗一遍，别让模型以为操作没发生。
+ */
+function jsonSafe(value, seen = new Set()) {
+  if (value === null) return null;
+  const type = typeof value;
+  if (type === "number") {
+    if (Object.is(value, -0)) return 0;
+    return Number.isFinite(value) ? value : null;
+  }
+  if (type === "string" || type === "boolean") return value;
+  if (type === "undefined" || type === "function" || type === "symbol") return undefined;
+  if (type === "bigint") return value.toString();
+  if (type !== "object") return null;
+  if (seen.has(value)) return null;
+  if (Array.isArray(value)) {
+    seen.add(value);
+    const out = value.map((item) => {
+      const safe = jsonSafe(item, seen);
+      return safe === undefined ? null : safe;
+    });
+    seen.delete(value);
+    return out;
+  }
+  if (value instanceof Date) return value.toISOString();
+  if (ArrayBuffer.isView(value)) return Array.from(value);
+  seen.add(value);
+  const out = {};
+  for (const key of Object.keys(value)) {
+    const safe = jsonSafe(value[key], seen);
+    if (safe !== undefined) out[key] = safe;
+  }
+  seen.delete(value);
+  return out;
+}
+
 function json(res, status, body) {
   const text = JSON.stringify(body);
   res.writeHead(status, {
@@ -1245,7 +1286,7 @@ export function apply(ctx, config = {}) {
       jobStats.done += 1;
       jobStats.headless += 1;
       jobStats.last = { kind, at: Date.now(), mode: "host" };
-      return out;
+      return { ...out, computedBy: "host" };
     } catch (err) {
       jobStats.failed += 1;
       return { ok: false, error: `宿主侧算 ${kind} 失败：${(err && err.message) || err}`, headless: true };
@@ -1289,7 +1330,12 @@ export function apply(ctx, config = {}) {
     return layer;
   };
 
-  const runPixelJob = (kind, params = {}, timeoutMs) => new Promise((resolve) => {
+  const runPixelJob = (kind, params = {}, timeoutMs, forceHeadless = false) => new Promise((resolve) => {
+    if (forceHeadless) {
+      // paint / posterize 这类新管线只在宿主侧有一份实现：不交给浏览器，避免两套算法不一致
+      runHeadlessPixel(kind, params).then(resolve);
+      return;
+    }
     if (config.headless !== false && HEADLESS_KINDS.has(kind) && !panelLive()) {
       // 没有面板 → 直接宿主侧算，不再干等 5 秒超时
       runHeadlessPixel(kind, params).then((out) => {
@@ -1337,8 +1383,10 @@ export function apply(ctx, config = {}) {
     if (payload && payload.ok) jobStats.done += 1;
     else if (payload && payload.error === "timeout") jobStats.timeout += 1;
     else jobStats.failed += 1;
-    jobStats.last = { id: job.id, kind: job.kind, at: Date.now() };
-    job.settle(payload || { ok: false, error: "前端没有回结果" });
+    jobStats.last = { id: job.id, kind: job.kind, at: Date.now(), mode: "panel" };
+    const result = payload || { ok: false, error: "前端没有回结果" };
+    if (result.ok && !result.computedBy) result.computedBy = "panel";
+    job.settle(result);
     return true;
   };
 
@@ -1595,7 +1643,16 @@ export function apply(ctx, config = {}) {
         if (typeof tick.unref === "function") tick.unref();
       }
     }
-    return { ok: true, sessionId: id, bound: didBind, pending: !didBind, variant: meta.variant || null };
+    return {
+      ok: true,
+      sessionId: id,
+      bound: didBind,
+      pending: !didBind,
+      variant: meta.variant || null,
+      note: didBind
+        ? "已绑定：paint_canvas 会出现在**下一轮**工具表里（运行中的 agent 不会动态拿到新工具）。这一轮如果还看不见，继续用 /canvas-api/*，或让用户再发一条消息。"
+        : "还没绑定：先看 /diagnostics 的 scope.bound 与 tools.bindError，期间用 /canvas-api/* 顶一下。",
+    };
   };
 
   /** 前端关掉画界时调用：留 15 秒宽限，切标签时不会来回解绑/重绑。 */
@@ -1754,6 +1811,23 @@ export function apply(ctx, config = {}) {
             }
             return;
           }
+          // 绕过工具层直接跑宿主像素引擎（工具这一轮还没挂上时用；返回结果，不落画布）。
+          // POST {kind:"copy", params:{style:"paint", ...}} / {kind:"posterize", ...}
+          if (route === "/pixel" && req.method === "POST") {
+            try {
+              const body = JSON.parse((await readBody(req)) || "{}");
+              const kind = String(body.kind || "").trim();
+              if (!HEADLESS_KINDS.has(kind)) {
+                json(res, 400, { ok: false, error: `不支持的像素任务：${kind || "(空)"}（可用：${[...HEADLESS_KINDS].join(" / ")}）` });
+                return;
+              }
+              const out = await runHeadlessPixel(kind, body.params || body.args || {});
+              json(res, 200, { ok: Boolean(out && out.ok), ...(out || {}) });
+            } catch (err) {
+              json(res, 500, { ok: false, error: String((err && err.message) || err) });
+            }
+            return;
+          }
           if (route === "/doc" && req.method === "GET") {
             json(res, 200, {
               ok: true,
@@ -1865,11 +1939,14 @@ export function apply(ctx, config = {}) {
                 color: typeof s.color === "string" ? s.color : "#111111",
                 size: Math.max(1, Math.min(400, Number(s.size) || 8)),
                 opacity: s.opacity === undefined ? 1 : Math.max(0.02, Math.min(1, Number(s.opacity))),
-                mode: s.mode === "eraser" ? "eraser" : "brush",
+                mode: s.mode === "eraser" ? "eraser" : (s.mode === "fill" ? "fill" : "brush"),
                 brush: s.brush,
                 taper: s.taper === true,
                 minSize: s.minSize,
                 points: normalizePoints(s.points, docs.doc.width, docs.doc.height),
+                holes: Array.isArray(s.holes) && s.holes.length
+                  ? s.holes.map((hole) => normalizePoints(hole, docs.doc.width, docs.doc.height))
+                  : undefined,
               }));
               const layer = docs.append(normalized, body.layer);
               json(res, 200, {
@@ -2226,18 +2303,25 @@ export function apply(ctx, config = {}) {
         style: {
           type: "string",
           enum: ["lineart", "flat", "anime", "paint"],
-          description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（默认）；paint 笔触复刻——按网格铺彩色短线（颜色取局部均色、方向沿等色线、透明度随对比度），适合厚涂/渐变/火焰这种没有闭合边界的图，再叠一层线稿。",
+          description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（默认）；paint 五步复刻——铺底（大色块 fill）→ 塑形（结构张量方向场的大笔触）→ 过渡（明暗交界补中间色）→ 收边（色阶边界短线）→ 点睛（小高光），默认建「铺底/塑形/过渡/收边/点睛」5 层；只在宿主侧算，有面板也一样。",
         },
-        paintStep: { type: "number", description: "copy style=paint: 细节网格边长（像素），默认按画布面积与 maxStrokes 自动算（一般 8~24）。越小越细，笔数也越多。" },
-        maxStrokes: { type: "number", description: "copy style=paint: 笔触总额，默认 8000（上限 20000）。6000 快、看结构；12000 才接近成图质感，代价是面板重绘更慢。" },
-        paintPasses: { type: "number", description: "copy style=paint: 2=先粗铺整幅再补细节（默认），1=只粗铺（快，适合先看大关系）。" },
-        paintMinLum: { type: "number", description: "copy style=paint: 比这个亮度更白的格子当背景跳过，默认 240。" },
-        lineart: { type: "boolean", description: "copy style=paint: 是否再叠一层线稿，默认 true；只要笔触就 false。" },
+        paintStep: { type: "number", description: "copy style=paint: 取样与笔距的基准（像素），默认 10。越小笔触越密，但塑形/过渡层会多。" },
+        maxStrokes: { type: "number", description: "copy style=paint: 总笔数上限，默认 3000。五步各有硬上限（塑形 200 / 过渡 320 / 收边 420 / 点睛 80，合计约 1000 笔），铺底色块另算。比 0.1.41 的 8000 小是故意的：这是画师的几百笔，不是点彩几千笔。" },
+        paintStages: { type: "string", description: "copy style=paint: 只跑其中几步，逗号分隔 base,block,blend,edge,accent（默认五步都跑）。例如只补轮廓 \"base,edge\"；重跑某层前先清掉旧层。" },
+        paintColors: { type: "number", description: "copy style=paint: 铺底层并成几档大色，默认 6（4~8）。" },
+        paintBlocks: { type: "number", description: "copy style=paint: 铺底层最多几块色，默认 18（十几个多边形，不是几千笔）。" },
+        paintBaseMinArea: { type: "number", description: "copy style=paint: 铺底最小色块像素，默认画布面积/1500（1080×1440 约 1037）。" },
+        paintEdgeMinLength: { type: "number", description: "copy style=paint: 收边用色阶边界折线的最短长度，默认 24。" },
+        paintEdgeMaxLines: { type: "number", description: "copy style=paint: 收边最多取几条色阶边界折线，默认 1800。" },
+        paintPasses: { type: "number", description: "旧参数，已被 paintStages 取代：1 等价于 paintStages=\"base,block\"；保留兼容。" },
+        paintMinLum: { type: "number", description: "copy style=paint: 亮度达到这个值就当白底，默认 244。浅色衣袍调低一点（236）。" },
+        lineart: { type: "boolean", description: "旧参数，paint 的「收边」已经是独立一层，不再额外叠线稿；保留兼容。" },
         colors: { type: "number", description: "copy / posterize / palette: 主色档数 2~12（copy 默认 6，posterize 默认 8）。彩稿要火、金、肤这些颜色都出来，给 10~12。" },
         minFill: { type: "number", description: "copy: 小于多少像素的闭合区域不填色，默认 320。" },
         target: { type: "number", description: "fix: 目标覆盖率百分比，默认 90。到了就停。" },
         maxRounds: { type: "number", description: "fix: 最多迭代几轮，默认 3（上限 5）。" },
         refLayer: { type: "string", description: "copy / fix: 用哪一个图片层当参考图，默认第一张可见图片层。" },
+        forceHeadless: { type: "boolean", description: "像素任务强制走宿主侧引擎（copy style=paint / posterize 本来就固定走宿主）。回报里的 computedBy 写 host 或 panel，两条路径行为不一致时用这个对比排查。" },
         mode: {
           type: "string",
           enum: ["edge", "center"],
@@ -2264,9 +2348,10 @@ export function apply(ctx, config = {}) {
       render: (_args, value) => [{ type: "text", text: JSON.stringify(value, null, 2) }],
     },
     async execute(args) {
-      const action = args && args.action;
       docs.syncFromDisk();
       try {
+        return jsonSafe(await (async () => {
+        const action = args && args.action;
         switch (action) {
           case "new": {
             let savedPath = null;
@@ -2535,7 +2620,7 @@ export function apply(ctx, config = {}) {
               rect,
               zoom: args.zoom === undefined ? 1 : Number(args.zoom),
               layer: args.layer === undefined ? null : args.layer,
-            });
+            }, undefined, args.forceHeadless === true);
             if (!job.ok) return { ok: false, error: job.error, revision: docs.revision };
             const file = writePng(job.dataUrl, "view");
             return {
@@ -2595,7 +2680,7 @@ export function apply(ctx, config = {}) {
                   : "这就是参考图原文件，用 read_image 直接看；要看某一块就带 rect=[x,y,w,h]。",
               };
             }
-            const job = await runPixelJob("ref", { rect, zoom: args.zoom === undefined ? 1 : Number(args.zoom), layer: target.id });
+            const job = await runPixelJob("ref", { rect, zoom: args.zoom === undefined ? 1 : Number(args.zoom), layer: target.id }, undefined, args.forceHeadless === true);
             if (!job.ok) return { ok: false, error: job.error, revision: docs.revision };
             const file = writePng(job.dataUrl, "ref");
             return {
@@ -2618,7 +2703,7 @@ export function apply(ctx, config = {}) {
               y: Math.round(Number(args.y)),
               rect,
               color: args.color || null,
-            }, PIXEL_TIMEOUT_MS * 3);
+            }, PIXEL_TIMEOUT_MS * 3, args.forceHeadless === true);
             if (!job.ok) return { ok: false, error: job.error, revision: docs.revision };
             if (!job.polygons || job.polygons.length === 0) throw new Error("这个种子点没围出可填的区域：先有线稿边界，或者换一个点");
             const want = String(args.fillLayer || args.layer || "色块").trim();
@@ -2662,6 +2747,13 @@ export function apply(ctx, config = {}) {
           case "copy": {
             const style = args.style === "lineart" || args.style === "flat" || args.style === "paint" ? args.style : "anime";
             const rect = parseRect(args.rect, docs.doc.width, docs.doc.height);
+            const isPaint = style === "paint";
+            // paint 是五步管线，只在宿主侧算：有面板也走宿主，保证「有面板/没面板」同一套层数和笔法。
+            const paintStages = isPaint
+              ? (typeof args.paintStages === "string" && args.paintStages.trim()
+                ? args.paintStages
+                : (args.paintPasses === 1 ? "base,block" : undefined))
+              : undefined;
             const job = await runPixelJob("copy", {
               rect,
               style,
@@ -2680,7 +2772,13 @@ export function apply(ctx, config = {}) {
               maxStrokes: args.maxStrokes,
               paintPasses: args.paintPasses,
               paintMinLum: args.paintMinLum,
-            }, PIXEL_TIMEOUT_MS * 3);
+              paintStages,
+              paintColors: args.paintColors,
+              paintBlocks: args.paintBlocks,
+              paintBaseMinArea: args.paintBaseMinArea,
+              paintEdgeMinLength: args.paintEdgeMinLength,
+              paintEdgeMaxLines: args.paintEdgeMaxLines,
+            }, PIXEL_TIMEOUT_MS * 3, isPaint);
             if (!job.ok) return { ok: false, error: job.error, revision: docs.revision };
             const created = [];
             // 同名空层直接复用，避免反复 copy 堆出一串「线稿 2」「色块 3」
@@ -2690,8 +2788,49 @@ export function apply(ctx, config = {}) {
               if (found && !found.locked && !found.image && (found.strokes || []).length === 0) return found;
               return docs.addLayer(want || undefined);
             };
-            // 先铺底色（笔触 / 色块都在线稿下面），再描线，顺序就是画师的习惯
-            if (style === "paint" && Array.isArray(job.paint) && job.paint.length > 0) {
+            // paint 的五步层是可重跑的：同名层先清空再落，避免越重跑越厚、出现一串同名层
+            const pickStageLayer = (name) => {
+              const want = String(name || "").trim();
+              const found = want ? docs.layer(want) : null;
+              if (found && !found.locked && !found.image) {
+                if ((found.strokes || []).length > 0) docs.clear(found.id);
+                return found;
+              }
+              return docs.addLayer(want || undefined);
+            };
+            // ① 五步管线：铺底 → 塑形 → 过渡 → 收边 → 点睛，一步一层（按次序落层，后面的盖在前面上）
+            if (isPaint && Array.isArray(job.paintStages)) {
+              for (const stage of job.paintStages) {
+                if (stage.kind === "fill") {
+                  if (!Array.isArray(stage.fills) || stage.fills.length === 0) continue;
+                  const layer = pickStageLayer(stage.name);
+                  await appendInChunks(
+                    stage.fills.map((f) => ({ mode: "fill", color: f.color, size: 1, opacity: 1, points: f.points, holes: f.holes || [] })),
+                    layer.id,
+                  );
+                  created.push({ name: layer.name, kind: "fill", items: stage.fills.length, stage: stage.key });
+                } else {
+                  if (!Array.isArray(stage.strokes) || stage.strokes.length === 0) continue;
+                  const layer = pickStageLayer(stage.name);
+                  const brush = BRUSH_IDS.includes(stage.brush) ? stage.brush : "round";
+                  await appendInChunks(
+                    stage.strokes.map((s) => ({
+                      mode: "brush",
+                      color: s.color,
+                      size: s.size,
+                      opacity: s.opacity,
+                      brush,
+                      taper: s.taper === true || stage.taper === true,
+                      minSize: s.minSize === undefined ? stage.minSize : s.minSize,
+                      points: s.points,
+                    })),
+                    layer.id,
+                  );
+                  created.push({ name: layer.name, kind: "paint", items: stage.strokes.length, stage: stage.key });
+                }
+              }
+            } else if (isPaint && Array.isArray(job.paint) && job.paint.length > 0) {
+              // 兼容旧宿主：只回 job.paint 的单层笔触
               const layer = pickLayer(args.fillLayer || "笔触");
               await appendInChunks(
                 job.paint.map((p) => ({
@@ -2699,14 +2838,14 @@ export function apply(ctx, config = {}) {
                   color: p.color,
                   size: p.size,
                   opacity: p.opacity,
-                  brush: BRUSH_IDS.includes(args.paintBrush) ? args.paintBrush : "round",
+                  brush: "hard",
                   points: p.points,
                 })),
                 layer.id,
               );
               created.push({ name: layer.name, kind: "paint", items: job.paint.length });
             }
-            if (style !== "lineart" && job.fills.length > 0) {
+            if (!isPaint && style !== "lineart" && Array.isArray(job.fills) && job.fills.length > 0) {
               const layer = pickLayer(args.fillLayer || "色块");
               await appendInChunks(
                 job.fills.map((f) => ({ mode: "fill", color: f.color, size: 1, opacity: 1, points: f.points, holes: f.holes })),
@@ -2714,8 +2853,8 @@ export function apply(ctx, config = {}) {
               );
               created.push({ name: layer.name, kind: "fill", items: job.fills.length });
             }
-            // 厚涂图没有清晰墨线，默认不描线（强行描会拖出大黑斜线）；要就显式 lineart=true
-            if (style !== "flat" && (style !== "paint" || args.lineart === true) && job.paths.length > 0) {
+            // 非 paint：厚涂图没有清晰墨线，默认不描线；要就显式 lineart=true
+            if (!isPaint && style !== "flat" && Array.isArray(job.paths) && job.paths.length > 0) {
               const palette = job.palette || [];
               const darkest = palette.length
                 ? palette.reduce((a, b) => (lumOf(a) <= lumOf(b) ? a : b))
@@ -2755,7 +2894,8 @@ export function apply(ctx, config = {}) {
               }
             }
             // 自动验收，让模型不用再问一次
-            const cmp = await runPixelJob("compare", { rect: job.rect }, PIXEL_TIMEOUT_MS * 2);
+            const cmp = await runPixelJob("compare", { rect: job.rect }, PIXEL_TIMEOUT_MS * 2, isPaint);
+            const summary = created.map((c) => `${c.name}(${c.items})`).join(" + ") || "没有可画的内容";
             return {
               ok: true,
               revision: docs.revision,
@@ -2770,14 +2910,18 @@ export function apply(ctx, config = {}) {
               created,
               palette: job.palette,
               lines: job.lines,
-              fills: job.fills.length,
-              paint: Array.isArray(job.paint) ? job.paint.length : 0,
+              fills: Array.isArray(job.fills) ? job.fills.length : 0,
+              paint: isPaint ? (job.paint || 0) : 0,
+              paintLayers: isPaint ? created.map((c) => ({ name: c.name, kind: c.kind, items: c.items })) : null,
               paintStats: job.paintStats || null,
               points: job.points,
+              computedBy: job.computedBy || null,
               metrics: cmp.ok ? cmp.metrics : null,
-              hint: `已按 ${style} 复刻：${created.map((c) => `${c.name}(${c.items})`).join(" + ") || "没有可画的内容"}。`
+              hint: (isPaint
+                ? `五步复刻完成：${summary}。每层可单独显隐（action=layer layerOp=set visible=false）；只重跑某几步给 paintStages，比如 "base,block"。`
+                : `已按 ${style} 复刻：${summary}。`)
                 + (cmp.ok ? `覆盖率 ${cmp.metrics.coveragePct}%，多画 ${cmp.metrics.extraPct}%。` : "（验收没跑成，稍后 action=compare 再看）")
-                + "想补差距就 action=fix。",
+                + (isPaint ? "缺口用 action=fix 补；想更细就给更小的 paintStep 重跑过渡/收边。" : "想补差距就 action=fix。"),
             };
           }
           case "posterize": {
@@ -2794,7 +2938,7 @@ export function apply(ctx, config = {}) {
               lines: args.lines === true,
               minLength: args.minLength,
               maxLines: args.maxLines,
-            }, PIXEL_TIMEOUT_MS * 3);
+            }, PIXEL_TIMEOUT_MS * 3, true);
             if (!job.ok) return { ok: false, error: job.error, revision: docs.revision };
             const created = [];
             const pickLayer = (name) => {
@@ -2822,7 +2966,7 @@ export function apply(ctx, config = {}) {
               );
               created.push({ name: layer.name, kind: "line", items: job.paths.length });
             }
-            const cmp = await runPixelJob("compare", { rect }, PIXEL_TIMEOUT_MS * 2);
+            const cmp = await runPixelJob("compare", { rect }, PIXEL_TIMEOUT_MS * 2, true);
             return {
               ok: true,
               revision: docs.revision,
@@ -2830,6 +2974,7 @@ export function apply(ctx, config = {}) {
               created,
               palette: job.stats && job.stats.palette,
               stats: job.stats,
+              computedBy: job.computedBy || null,
               metrics: cmp.ok ? cmp.metrics : null,
               hint: `已按 ${job.stats ? job.stats.colorCount : "?"} 色阶分区复刻：${created.map((c) => `${c.name}(${c.items})`).join(" + ") || "没有可画的内容"}。`
                 + (cmp.ok ? `覆盖率 ${cmp.metrics.coveragePct}%，多画 ${cmp.metrics.extraPct}%，色差 ${cmp.metrics.meanColorDiff}。` : "")
@@ -2843,7 +2988,7 @@ export function apply(ctx, config = {}) {
             const rounds = [];
             let last = null;
             for (let i = 0; i < maxRounds; i += 1) {
-              const cmp = await runPixelJob("compare", { rect }, PIXEL_TIMEOUT_MS * 2);
+              const cmp = await runPixelJob("compare", { rect }, PIXEL_TIMEOUT_MS * 2, args.forceHeadless === true);
               if (!cmp.ok) return { ok: false, error: cmp.error, rounds, revision: docs.revision };
               last = cmp.metrics;
               const entry = {
@@ -2875,7 +3020,7 @@ export function apply(ctx, config = {}) {
                   tolerance: Math.min(2, Number(args.tolerance) || 2),
                   minLength: 6,
                   maxLines: 30,
-                }, PIXEL_TIMEOUT_MS * 2);
+                }, PIXEL_TIMEOUT_MS * 2, args.forceHeadless === true);
                 if (!tr.ok || !tr.paths.length) continue;
                 const brush = BRUSH_IDS.includes(args.brush) ? args.brush : "liner";
                 const strokes = tr.paths
@@ -2889,7 +3034,7 @@ export function apply(ctx, config = {}) {
               if (added === 0) break;
             }
             // 收尾再验收一次，数字才是补完后的
-            const final = await runPixelJob("compare", { rect }, PIXEL_TIMEOUT_MS * 2);
+            const final = await runPixelJob("compare", { rect }, PIXEL_TIMEOUT_MS * 2, args.forceHeadless === true);
             return {
               ok: true,
               revision: docs.revision,
@@ -2914,7 +3059,7 @@ export function apply(ctx, config = {}) {
               fitStep: args.fitStep,
               widths: args.widths === true,
               mode: args.mode === "center" ? "center" : "edge",
-            });
+            }, undefined, args.forceHeadless === true);
             if (!job.ok) return { ok: false, error: job.error, revision: docs.revision };
             return {
               ok: true,
@@ -2944,7 +3089,7 @@ export function apply(ctx, config = {}) {
               y: Math.round(Number(args.y)),
               layer: args.layer === undefined ? null : args.layer,
               on: args.on === "canvas" ? "canvas" : "ref",
-            });
+            }, undefined, args.forceHeadless === true);
             if (!job.ok) return { ok: false, error: job.error, revision: docs.revision };
             return { ok: true, revision: docs.revision, ...job };
           }
@@ -2952,7 +3097,7 @@ export function apply(ctx, config = {}) {
             const job = await runPixelJob("compare", {
               rect: parseRect(args.rect, docs.doc.width, docs.doc.height),
               layer: args.layer === undefined ? null : args.layer,
-            });
+            }, undefined, args.forceHeadless === true);
             if (!job.ok) return { ok: false, error: job.error, revision: docs.revision };
             const file = writePng(job.dataUrl, "compare");
             return {
@@ -2966,7 +3111,7 @@ export function apply(ctx, config = {}) {
           }
           case "palette": {
             const k = Math.max(2, Math.min(8, Math.round(Number(args.k) || 6)));
-            const job = await runPixelJob("palette", { k, rect: parseRect(args.rect, docs.doc.width, docs.doc.height), layer: args.layer === undefined ? null : args.layer });
+            const job = await runPixelJob("palette", { k, rect: parseRect(args.rect, docs.doc.width, docs.doc.height), layer: args.layer === undefined ? null : args.layer }, undefined, args.forceHeadless === true);
             if (!job.ok) return { ok: false, error: job.error, revision: docs.revision };
             return { ok: true, revision: docs.revision, ...job };
           }
@@ -2993,8 +3138,9 @@ export function apply(ctx, config = {}) {
           default:
             return { ok: false, error: `未知 action: ${action}` };
         }
+        })());
       } catch (err) {
-        return { ok: false, error: String((err && err.message) || err) };
+        return jsonSafe({ ok: false, error: String((err && err.message) || err) });
       }
     },
     isConcurrencySafe: () => false,
