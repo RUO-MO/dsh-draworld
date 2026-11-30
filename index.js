@@ -2926,6 +2926,26 @@ export function apply(ctx, config = {}) {
                 result = docs.moveLayer(body.layer || body.id, body.offset);
               } else if (body.op === "layer.remove") {
                 result = docs.removeLayer(body.id);
+              } else if (body.op === "replicate") {
+                // 不经过模型、但写进**当前这块画布**的复刻入口。
+                // 和 CLI 的区别：CLI 起临时目录跑完吐 PNG（离线），这里落到用户眼前的文档里，
+                // 人和模型之后都能继续改、继续撤销。
+                if (!definition || typeof definition.execute !== "function") {
+                  json(res, 503, { ok: false, error: "paint_canvas 还没注册好，稍等一秒再试" });
+                  return;
+                }
+                result = await definition.execute({
+                  action: "replicate",
+                  path: body.path,
+                  style: body.style,
+                  maxStrokes: body.maxStrokes,
+                  paintStep: body.paintStep,
+                  target: body.target,
+                  maxRounds: body.maxRounds,
+                  rect: body.rect,
+                  autoCheck: body.autoCheck,
+                  autoFix: body.autoFix,
+                });
               } else {
                 json(res, 400, { ok: false, error: `未知操作: ${body.op}` });
                 return;

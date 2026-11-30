@@ -218,7 +218,17 @@ https://github.com/RUO-MO/dsh-draworld
 
 **复刻只要一条命令**（不用自己拼 copy / trace / compare / fix）：
 
-让模型调 `paint_canvas action=replicate path="D:\ref\xxx.png"`，或者自己跑 CLI：
+让模型调 `paint_canvas action=replicate path="D:\ref\xxx.png"`——结果直接落在你眼前那块画布上，人和模型都能接着改。
+
+想绕过模型自己触发，走同一个文档（**不是另起一份**）：
+
+```
+POST /canvas-api/op  {"op":"replicate","path":"D:\\ref\\xxx.png","target":0.95}
+```
+
+它写进宿主当前正在编辑的 `doc.json`，撤销、调层、继续画全都照常，等价于模型帮你按了一次。
+
+`tools/replicate.mjs` 是开发自测/批量出图用的**离线**副本（临时目录跑完吐 PNG，不碰宿主画布），不算使用入口：
 
 ```
 node tools/replicate.mjs --ref 参考图.png --out 成品.png --target 0.95 --formats png,svg,pngs
@@ -331,7 +341,9 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
-**0.1.56**：修「每次启动都要老半天」的根因——`paint_canvas` 默认改成**全局注册**（以前默认按会话绑定，新会话里模型看不到这个工具，只能读目录/找端口去猜"画界是什么"）。诊断接口加 `hint`，`tools.ok:false` 时直接用中文说明原因和两种修法。`--target` 收敛改成双口径：同时报「非白区覆盖率」和「对应整幅」，并写明白底多少比例不落笔——避免"报达标但整幅只有 75%"看起来像骗人。新增 `复刻.bat`（把图拖上去直接出图，不经过模型）。
+**0.1.57**：删掉 `复刻.bat`。它包的是离线 CLI——另起临时目录跑完吐一张 PNG，跟你眼前那块画布毫无关系：笔迹不进文档、不能撤销、不能接着改。插件不该有这种"单独启动"的旁路，等于把最核心的东西（同一份文档）绕掉了。需要"不经过模型"时的正确入口已补进 `/op`：`{"op":"replicate","path":…}` 直接写进宿主当前文档，撤销/调层/继续画照常。`tools/replicate.mjs` 降级为开发自测与批量出图工具，不算使用入口。
+
+**0.1.56**：修「每次启动都要老半天」的根因——`paint_canvas` 默认改成**全局注册**（以前默认按会话绑定，新会话里模型看不到这个工具，只能读目录/找端口去猜"画界是什么"）。诊断接口加 `hint`，`tools.ok:false` 时直接用中文说明原因和两种修法。`--target` 收敛改成双口径：同时报「非白区覆盖率」和「对应整幅」，并写明白底多少比例不落笔——避免"报达标但整幅只有 75%"看起来像骗人。
 
 **0.1.55**：取消输入框斜杠命令 `/replicate` / `/rep`。命令面不进模型消息，跑完模型完全不知道发生了什么，接着想改图还得重新解释一遍；附件那条路也只在命令面上有，反而多一层。现在入口只剩两个：模型调 `paint_canvas action=replicate`（人在同一个会话里能继续对话改图），或 CLI `tools/replicate.mjs`（不依赖宿主）。`index.js` 里 `ctx.inject(["commands"])` / `commands.register` / 附件 readImage 那段全删，`tools/command-test.mjs` 一并删除。
 
