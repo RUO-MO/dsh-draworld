@@ -329,6 +329,8 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.1.49**：把 `tools/replicate.mjs` 打进 npm 包（`files` 补一项）。0.1.48 只打了插件本体，从 registry 装下来的副本里没有这条 CLI；现在 `node node_modules/@xenra/dsh-draworld/tools/replicate.mjs --ref …` 也能直接跑，插件内的 `action=replicate` 不受影响。
+
 **0.1.48**：复刻加单一入口——`action=replicate`（给 path 就建画布→导入→判型→跑管线→自检→diff）与 `tools/replicate.mjs` 一条 CLI 命令出成品。判型按「彩色像素占比 + 白底占比 + 量化色数 + 边缘密度」三选一（lineart / flat / paint），采样 20 万点约 30ms。报告新增 `inkCoveragePct`（相对参考图非白区域的覆盖率）——整幅覆盖率会被白底稀释，白底 78% 的线稿画满也只有 22%。顺手修 `copy` 线稿路径的 `maxLines` 默认 160 → 2400、`minLength` 16 → 8（原来 160 条只够画个记号，覆盖率只有 2%）。`replicate` 支持 `rect` 只复刻局部、`autoFix` 自动补漏、`autoCheck=false` 跳过自检。PROTOCOL 把这条命令提到了最前面。
 eplicate 支持 
 
