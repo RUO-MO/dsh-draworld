@@ -396,6 +396,9 @@ const PROTOCOL = `**要复刻一张图，第一条命令就用它，不要自己
 \`style=paint|flat|lineart\` 可强制不走判型；\`autoFix=true\` 让线稿/平涂自动补漏；\`autoCheck=false\` 跳过自检省时间。
 只有它跑完还觉得不够，才用下面的手工手段（view / ref / pick / trace / fill / compare / snapshot）。
 
+**输入框里也有斜杠命令，同名同参数，不进模型消息、不耗 token：**
+\`/replicate "D:\\ref\\xxx.png"\`（简写 \`/rep\`）。用户提到 \`/replicate\` 时说明他用的是斜杠命令面，不用你代跑；他要你看结果时再 \`action=view\` 或 \`action=compare\`。
+
 ---
 
 你可以用 \`paint_canvas\` 在界面里的一块真画布上作画，用户也能在同一块画布上画。
@@ -1808,6 +1811,8 @@ export function apply(ctx, config = {}) {
   let prompt = ctx.get ? ctx.get("systemPrompt") : ctx.systemPrompt;
   let agents = ctx.get ? ctx.get("agents") : ctx.agents;
   let webServer = ctx.get ? ctx.get("webServer") : ctx.webServer;
+  // 输入框斜杠命令服务（/replicate）。和上面几个一样是懒注入，先 get 碰运气。
+  let commands = ctx.get ? ctx.get("commands") : ctx.commands;
   const rootDir = path.resolve(config.dir || path.join(process.cwd(), ".dsh-draworld"));
   const paths = new PathSettings(rootDir);
   let dir = paths.values.cacheDir;
@@ -1824,7 +1829,10 @@ export function apply(ctx, config = {}) {
     // 会话补绑 20 秒还没成功，会退回全局注册并把原因记在这（诊断里可见）
     scopeFallback: null,
     // 各服务到没到位：诊断里直接列出来，省得靠 bound:false 猜
-    services: { tools: false, systemPrompt: false, agents: false, webServer: false },
+    services: { tools: false, systemPrompt: false, agents: false, webServer: false, commands: false },
+    // 输入框命令注册结果（诊断里能看出 /replicate 到底挂上没有、为什么没挂）
+    commandOk: false,
+    commandError: null,
     // 最近一次绑定失败的原因（resolveAgent 找不到 / register 抛错）
     bindError: null,
     // 端点信息：GUI 端口每次重启都可能变，写进 endpoint.json 给脚本用
@@ -4123,6 +4131,14 @@ export function apply(ctx, config = {}) {
   }
   onServicesReady();
 
+  if (!commands && typeof ctx.inject === "function") {
+    ctx.inject(["commands"], (scope) => {
+      commands = (scope && scope.commands) || (scope && scope.get ? scope.get("commands") : null);
+      state.services.commands = Boolean(commands);
+      mountCommands();
+    });
+  }
+
   if (webServer) mount();
   else if (typeof ctx.inject === "function") {
     ctx.inject(["webServer"], (scope) => {
@@ -4133,6 +4149,115 @@ export function apply(ctx, config = {}) {
       }
     });
   }
+
+  // ---- 输入框命令：/replicate -------------------------------------------
+  // 用户要的是「在输入框打一条命令就开画」，不必每次跟模型解释一遍。
+  // commands 服务正是干这个的：/replicate … 直接对 agent 执行，不产生模型消息、不耗 token。
+  state.services.commands = Boolean(commands);
+
+  /** 把命令后面那串文本拆成参数：路径可以不加引号，带空格时用 "…" 包起来。 */
+  const parseReplicateLine = (raw) => {
+    const tokens = [];
+    let cur = "";
+    let quote = "";
+    for (const ch of String(raw || "")) {
+      if (quote) {
+        if (ch === quote) quote = "";
+        else cur += ch;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (/\s/.test(ch)) { if (cur) { tokens.push(cur); cur = ""; } continue; }
+      cur += ch;
+    }
+    if (cur) tokens.push(cur);
+    const opts = { path: "", style: "auto", autoCheck: true };
+    const loose = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const t = tokens[i];
+      if (t === "--no-check") { opts.autoCheck = false; continue; }
+      if (t === "--autofix") { opts.autoFix = true; continue; }
+      if (t.startsWith("--")) {
+        const key = t.slice(2).toLowerCase();
+        const val = tokens[i + 1];
+        if (val !== undefined) i += 1;
+        if (key === "style") opts.style = val;
+        else if (key === "strokes" || key === "maxstrokes") opts.maxStrokes = Number(val) || undefined;
+        else if (key === "step" || key === "paintstep") opts.paintStep = Number(val) || undefined;
+        else if (key === "rect") {
+          const parts = String(val || "").split(/[,\sx×]+/).map(Number).filter((n) => Number.isFinite(n));
+          if (parts.length >= 4) opts.rect = parts.slice(0, 4);
+        } else if (key === "path" || key === "ref") opts.path = val || "";
+        continue;
+      }
+      loose.push(t);
+    }
+    if (!opts.path && loose.length) opts.path = loose.join(" ");
+    return opts;
+  };
+
+  const REPLICATE_USAGE = [
+    "用法：/replicate <参考图绝对路径> [--style paint|flat|lineart|anime] [--strokes 6000] [--step 8] [--rect x,y,w,h] [--autofix] [--no-check]",
+    "例：/replicate \"D:\\DATA\\DOUBAOdata\\约稿任务沟通 (2).png\"",
+    "路径带空格要加引号；不带引号会拼成一条路径。",
+  ].join("\n");
+
+  const replicateCommandHandler = async ({ rawInput }) => {
+    const opts = parseReplicateLine(rawInput);
+    if (!opts.path) return { kind: "success", text: REPLICATE_USAGE };
+    if (!definition || typeof definition.execute !== "function") {
+      return { kind: "error", text: "画界还没就绪（paint_canvas 未注册）：先打开右栏「画界」面板，或稍等一秒再发一次。" };
+    }
+    try {
+      const r = await definition.execute({ action: "replicate", ...opts });
+      if (!r || r.ok === false) return { kind: "error", text: `复刻失败：${(r && r.error) || "未知原因"}` };
+      const d = r.detect || {};
+      const m = r.metrics || {};
+      const pct = (v) => `${Math.round(Number(v || 0) * 100)}%`;
+      const lines = [
+        `复刻完成 · ${r.style}${r.styleSource === "detected" ? "（自动判型）" : "（手动指定）"}`,
+        `判型依据  色数 ${d.colorCount ?? "?"} · 白底 ${pct(d.whiteFrac)} · 墨 ${pct(d.inkFrac)} · 边缘 ${pct(d.edgeDensity)}`,
+        `画布 ${r.canvas.width}×${r.canvas.height} · ${(r.layers || []).length} 层 · ${r.strokes} 笔`,
+      ];
+      if (m.coveragePct !== undefined) {
+        lines.push(`覆盖率 ${m.coveragePct}%${r.inkCoveragePct == null ? "" : `（相对墨迹 ${r.inkCoveragePct}%）`}${m.meanDeltaE === undefined ? "" : ` · 色差 ΔE≈${m.meanDeltaE}`}`);
+      }
+      if (r.check && Array.isArray(r.check.warnings) && r.check.warnings.length) {
+        lines.push(`自检 ${r.check.warnings.slice(0, 2).join(" / ")}`);
+      }
+      lines.push(`耗时 ${(r.ms / 1000).toFixed(1)}s · 右栏「画界」里就是成品`);
+      if (r.next && r.next.length) lines.push(`下一步 ${r.next[0]}`);
+      return { kind: "success", text: lines.join("\n") };
+    } catch (err) {
+      return { kind: "error", text: `复刻出错：${(err && err.message) || err}` };
+    }
+  };
+
+  const mountCommands = () => {
+    if (!commands || typeof commands.register !== "function" || state.commandOk) return;
+    const defs = [
+      {
+        name: "replicate",
+        description: "用画界把一张参考图复刻成可编辑笔迹（判型→管线→自检，一条命令出成品）",
+        input: { hint: '<参考图绝对路径> [--style paint|flat|lineart] [--strokes N] [--rect x,y,w,h]' },
+        handler: replicateCommandHandler,
+      },
+      {
+        name: "rep",
+        description: "同 /replicate（简写）",
+        input: { hint: '<参考图绝对路径>' },
+        handler: replicateCommandHandler,
+      },
+    ];
+    try {
+      for (const def of defs) disposers.push(commands.register(def));
+      state.commandOk = true;
+      state.commandError = null;
+    } catch (err) {
+      state.commandError = `register: ${(err && err.message) || err}`;
+    }
+  };
+  mountCommands();
 
   scheduleUpdateCheck();
 

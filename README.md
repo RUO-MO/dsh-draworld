@@ -218,11 +218,22 @@ https://github.com/RUO-MO/dsh-draworld
 
 **复刻只要一条命令**（不用自己拼 copy / trace / compare / fix）：
 
+DSH 输入框里直接打（推荐，最快，不进模型消息）：
+
+```
+/replicate "D:\DATA\参考图.png"
+/rep "D:\DATA\参考图.png" --style paint --strokes 6000
+```
+
+命令行等价：
+
 ```
 node tools/replicate.mjs --ref 参考图.png --out 成品.png
 ```
 
 或让模型调 `paint_canvas action=replicate path="D:\ref\xxx.png"`。
+
+`/replicate` 的参数：`--style paint|flat|lineart|anime`、`--strokes N`、`--step N`、`--rect x,y,w,h`（只复刻局部）、`--autofix`、`--no-check`。路径带空格加引号，不加引号也会整段拼成一条路径。
 
 它一次跑完：按图建画布 → 参考图压成最底图片层 → **判型** → 对应管线 → 关层自检 → diff，打印一份报告（判型依据、层数、笔数、整幅/墨迹两种覆盖率、ΔE、下一步建议）。
 
@@ -329,6 +340,8 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.1.50**：输入框斜杠命令 `/replicate`（简写 `/rep`）。这是宿主 `ctx.commands` 的命令面：命令直接对 agent 执行，**不产生模型消息、不耗 token**，所以不用等模型理解你在说什么。带参数解析（路径加不加引号都行、`--style` / `--strokes` / `--step` / `--rect x,y,w,h` / `--autofix` / `--no-check`），跑完把判型依据、层数笔数、两个覆盖率、自检、耗时、下一步直接渲染在会话里。新增 `tools/command-test.mjs`（注册面 / 空参数用法 / 引号空格路径 / 坏路径报错 / 参数解析，五组断言）。
+
 **0.1.49**：把 `tools/replicate.mjs` 打进 npm 包（`files` 补一项）。0.1.48 只打了插件本体，从 registry 装下来的副本里没有这条 CLI；现在 `node node_modules/@xenra/dsh-draworld/tools/replicate.mjs --ref …` 也能直接跑，插件内的 `action=replicate` 不受影响。
 
 **0.1.48**：复刻加单一入口——`action=replicate`（给 path 就建画布→导入→判型→跑管线→自检→diff）与 `tools/replicate.mjs` 一条 CLI 命令出成品。判型按「彩色像素占比 + 白底占比 + 量化色数 + 边缘密度」三选一（lineart / flat / paint），采样 20 万点约 30ms。报告新增 `inkCoveragePct`（相对参考图非白区域的覆盖率）——整幅覆盖率会被白底稀释，白底 78% 的线稿画满也只有 22%。顺手修 `copy` 线稿路径的 `maxLines` 默认 160 → 2400、`minLength` 16 → 8（原来 160 条只够画个记号，覆盖率只有 2%）。`replicate` 支持 `rect` 只复刻局部、`autoFix` 自动补漏、`autoCheck=false` 跳过自检。PROTOCOL 把这条命令提到了最前面。
