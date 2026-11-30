@@ -307,6 +307,8 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 
 ## 版本与发布
 
+**0.1.47**：修「装了新版但界面还说已是最新」——`localVersion` 原来在进程启动时算一次就冻住（`readLocalVersion()` 读插件目录的 `package.json`），运行中 pnpm/npm 覆盖了副本它也不认；改成每次 `checkUpdate` 都重新读。顺带把定时检查从 **6 小时缩到 30 分钟**，发版后最多半小时就能在界面上看到，不用重启。`/canvas-api/update` 现在回报的 `local` 永远是当前磁盘上的真实版本。
+
 **0.1.46**：图层组从「固定 5 个壳」升级成真组——`groups[]` 顺序即 z 序、自定义组可增删改序、层可跨组移动与组内重排，`layers[]` 保持「同组连续」不变式（迁移与重载都守住）；新增 `action=group`（list/add/set/remove/move/moveLayer）与 `/op` 的 `group.*` / `layer.move`；`layer()` 支持 `组/层`、`组:层` 路径；骨架组禁止删除，删自定义组时 `force` 把层并到相邻组；面板组头加 `⋯`（组不透明度、改名、上移、下移、删组）、层拖拽换组、底部 `＋ 组`；新增 `tools/group-test.mjs`。
 
 **0.1.45**：paint 补齐 14 层栈——01 构图草稿、02 透视空层、03 精线稿、04 线稿上色（clipTo line + lockAlpha）、05 闭塞线、06a–e 固有色五部件、07/08 两级暗部（tone map）、09 铺光、10 程序纹理、11 高光（clipTo base）、12 镭射反光（clipTo highlight）、13 氛围、14 调色层；`clipTo` 支持 `role:` 并集；面板加组折叠/组显隐、blend/lockAlpha/hue/clipTo/grade 控件与「自检」；新增 `action=check` 与 `/canvas-api/check`。

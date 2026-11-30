@@ -1944,7 +1944,7 @@ export function apply(ctx, config = {}) {
   };
 
   // ---- 版本自检 ---------------------------------------------------------
-  const localVersion = String(config.version || "").trim() || readLocalVersion();
+  const currentLocalVersion = () => String(config.version || "").trim() || readLocalVersion() || "";
   let updateTimer = null;
 
   const checkUpdate = async () => {
@@ -1979,11 +1979,11 @@ export function apply(ctx, config = {}) {
     state.update = {
       checkedAt: Date.now(),
       latest: clean,
-      hasUpdate: Boolean(clean && localVersion && compareVersion(clean, localVersion) > 0),
+      hasUpdate: Boolean(clean && currentLocalVersion() && compareVersion(clean, currentLocalVersion()) > 0),
       url: `https://github.com/${UPDATE_REPO}/releases/tag/v${clean}`,
       error: null,
       enabled: true,
-      local: localVersion,
+      local: currentLocalVersion(),
     };
     return state.update;
   };
@@ -1995,8 +1995,8 @@ export function apply(ctx, config = {}) {
   const applyUpdate = async () => {
     const info = await checkUpdate();
     if (!info || !info.latest) throw new Error(info && info.error ? info.error : "没拿到新版本号");
-    const cmp = compareVersion(info.latest, localVersion);
-    if (cmp <= 0) return { upToDate: true, local: localVersion, latest: info.latest };
+    const cmp = compareVersion(info.latest, currentLocalVersion());
+    if (cmp <= 0) return { upToDate: true, local: currentLocalVersion(), latest: info.latest };
     const pm = ctx.get ? ctx.get("pluginManager") : ctx.pluginManager;
     if (!pm || (typeof pm.updateBundle !== "function" && typeof pm.installBundle !== "function")) {
       throw new Error("宿主没有暴露 pluginManager（只在 DSH Desktop 里可用）；这条就先去 Release 手动下载安装");
@@ -2021,19 +2021,21 @@ export function apply(ctx, config = {}) {
     state.update = {
       ...state.update,
       hasUpdate: failed,
-      lastApply: { at: Date.now(), to: info.latest, from: localVersion, application, step, restartRequired, message },
+      lastApply: { at: Date.now(), to: info.latest, from: currentLocalVersion(), application, step, restartRequired, message },
     };
     if (failed) throw new Error(message);
-    return { upToDate: false, local: localVersion, latest: info.latest, application, step, restartRequired, message };
+    return { upToDate: false, local: currentLocalVersion(), latest: info.latest, application, step, restartRequired, message };
   };
 
-  const scheduleUpdateCheck = () => {    if (state.update.enabled === false) return;
+  const scheduleUpdateCheck = () => {
+    if (state.update.enabled === false) return;
     setTimeout(() => {
       checkUpdate().catch(() => {});
     }, 3000);
+    // 30 分钟一次：发版后最多等半小时就能在界面上看到，不用重启
     updateTimer = setInterval(() => {
       checkUpdate().catch(() => {});
-    }, 6 * 60 * 60 * 1000);
+    }, 30 * 60 * 1000);
     if (updateTimer && typeof updateTimer.unref === "function") updateTimer.unref();
   };
 
@@ -2342,12 +2344,12 @@ export function apply(ctx, config = {}) {
               const body = req.method === "POST" ? JSON.parse((await readBody(req)) || "{}") : {};
               if (req.method === "POST" && body.apply) {
                 const applied = await applyUpdate();
-                json(res, 200, { ok: true, local: localVersion, ...state.update, apply: applied });
+                json(res, 200, { ok: true, local: currentLocalVersion(), ...state.update, apply: applied });
                 return;
               }
               const force = url.searchParams.get("force") === "1" || req.method === "POST";
               const result = force ? await checkUpdate() : state.update;
-              json(res, 200, { ok: true, local: localVersion, ...result });
+              json(res, 200, { ok: true, local: currentLocalVersion(), ...result });
             } catch (err) {
               json(res, 500, { ok: false, error: String((err && err.message) || err) });
             }
@@ -2389,7 +2391,7 @@ export function apply(ctx, config = {}) {
               doc: { ...docs.doc, revision: docs.revision },
               update: state.update,
               painting: state.painting,
-              version: localVersion,
+              version: currentLocalVersion(),
               pixelJobs: jobs.size,
             });
             return;
