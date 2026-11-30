@@ -2078,7 +2078,10 @@ export function apply(ctx, config = {}) {
     origin: null,
     // 默认按会话绑定：只有打开过画界的那个会话才看得见 paint_canvas。
     // 想退回旧行为（所有会话都有）就在插件配置里写 toolScope: "global"。
-    scope: config.toolScope === "global" ? "global" : "session",
+    // 默认全局：以前默认按会话绑定，导致新会话里 paint_canvas 根本不可见，
+    // 模型只能靠读目录/找端口去猜"画界是什么"，一次启动要好几分钟。
+    // 想退回会话绑定就在插件配置里写 toolScope: "session"。
+    scope: config.toolScope === "session" ? "session" : "global",
     // 会话补绑 20 秒还没成功，会退回全局注册并把原因记在这（诊断里可见）
     scopeFallback: null,
     // 各服务到没到位：诊断里直接列出来，省得靠 bound:false 猜
@@ -2670,6 +2673,13 @@ export function apply(ctx, config = {}) {
               plugin: "@xenra/dsh-draworld",
               brushes: BRUSH_IDS.length,
               tools: { service: Boolean(tool), ok: state.toolOk, error: state.toolError, bindError: state.bindError },
+              hint: state.toolOk
+                ? "paint_canvas 已全局注册，任何会话都能直接调。"
+                : (!tool
+                  ? "tools 服务还没注入（插件可能刚加载，等 1~2 秒再读一次）。"
+                  : (state.scope === "session"
+                    ? "工具按会话绑定，但没有任何会话 attach 过画界面板，所以 paint_canvas 不可见。要么先在右栏打开「画界」，要么把插件配置改成 toolScope: \"global\"。"
+                    : "tools 服务在，但 register() 没成功，看 error 字段。")),
               services: state.services,
               scope: { mode: state.scope, fallback: state.scopeFallback, attached: [...wanted], bound: [...bound.keys()], retries: [...bindRetries.entries()] },
               routes: { error: state.routeError, origin: state.origin },
@@ -3988,7 +3998,14 @@ export function apply(ctx, config = {}) {
               metrics,
               inkCoveragePct,
               convergence: target > 0
-                ? { target, rounds, inkCoveragePct, reached: inkCoveragePct !== null && inkCoveragePct >= target * 100 }
+                ? {
+                  target, rounds, inkCoveragePct,
+                  // 整幅覆盖率一定会被白底稀释：白底 25% 的图，非白区全画满也只有 75%。
+                  // 两个数一起给，避免「报达标但整幅只有 75%」这种看起来像骗人的情况。
+                  fullCoveragePct: metrics && metrics.coveragePct !== undefined ? metrics.coveragePct : null,
+                  blankPct: Math.round((1 - inkShare) * 1000) / 10,
+                  reached: inkCoveragePct !== null && inkCoveragePct >= target * 100,
+                }
                 : null,
               check: checked ? { baseCoveragePct: checked.baseCoveragePct, warnings: checked.warnings || [] } : null,
               fixed,

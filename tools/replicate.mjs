@@ -101,7 +101,10 @@ const lines = [
   `覆盖率   ${m.coveragePct === undefined ? '—' : `${m.coveragePct}%`}${res.inkCoveragePct === undefined || res.inkCoveragePct === null ? '' : `（相对墨迹 ${res.inkCoveragePct}%）`}${m.extraPct === undefined ? '' : `  多画 ${m.extraPct}%`}${m.meanColorDiff === undefined ? '' : `  色差 ${m.meanColorDiff}`}${m.meanDeltaE === undefined ? '' : `（ΔE≈${m.meanDeltaE}）`}`,
 ];
 if (res.convergence) {
-  lines.push(`收敛     ${res.convergence.inkCoveragePct}% / 目标 ${Math.round(res.convergence.target * 100)}%  ·  ${res.convergence.reached ? '已达标' : '未达标'}  ·  ${res.convergence.rounds} 轮`);
+  const c = res.convergence;
+  const full = c.fullCoveragePct === undefined || c.fullCoveragePct === null ? '' : `，对应整幅 ${c.fullCoveragePct}%`;
+  const blank = c.blankPct === undefined ? '' : `（白底 ${c.blankPct}% 不落笔，所以整幅上不去是正常的）`;
+  lines.push(`收敛     非白区 ${c.inkCoveragePct}% / 目标 ${Math.round(c.target * 100)}%${full}  ·  ${c.reached ? '已达标' : '未达标'}  ·  ${c.rounds} 轮${blank}`);
 }
 if (res.check) {
   lines.push(`自检     06 固有色覆盖 ${res.check.baseCoveragePct}%${res.check.warnings.length ? `  ·  ${res.check.warnings.join(' / ')}` : '  ·  没有层超载'}`);

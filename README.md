@@ -331,6 +331,8 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.1.56**：修「每次启动都要老半天」的根因——`paint_canvas` 默认改成**全局注册**（以前默认按会话绑定，新会话里模型看不到这个工具，只能读目录/找端口去猜"画界是什么"）。诊断接口加 `hint`，`tools.ok:false` 时直接用中文说明原因和两种修法。`--target` 收敛改成双口径：同时报「非白区覆盖率」和「对应整幅」，并写明白底多少比例不落笔——避免"报达标但整幅只有 75%"看起来像骗人。新增 `复刻.bat`（把图拖上去直接出图，不经过模型）。
+
 **0.1.55**：取消输入框斜杠命令 `/replicate` / `/rep`。命令面不进模型消息，跑完模型完全不知道发生了什么，接着想改图还得重新解释一遍；附件那条路也只在命令面上有，反而多一层。现在入口只剩两个：模型调 `paint_canvas action=replicate`（人在同一个会话里能继续对话改图），或 CLI `tools/replicate.mjs`（不依赖宿主）。`index.js` 里 `ctx.inject(["commands"])` / `commands.register` / 附件 readImage 那段全删，`tools/command-test.mjs` 一并删除。
 
 **0.1.54**：去掉 PS 验证负担——删除 `psd-check.py` / `verify-0151.mjs` 和 README 里的 psd-tools/Photoshop 验证说明；`export format=all` 不再含 PSD（只出 PNG/SVG/PNG 序列）；`psd` 仅保留显式兼容，不验证、不再作为交付路径。
