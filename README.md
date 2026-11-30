@@ -221,9 +221,12 @@ https://github.com/RUO-MO/dsh-draworld
 DSH 输入框里直接打（推荐，最快，不进模型消息）：
 
 ```
+[把参考图拖进输入框] /rep          ← 最顺手的用法：图 + 一条命令，不用记路径
 /replicate "D:\DATA\参考图.png"
 /rep "D:\DATA\参考图.png" --style paint --strokes 6000
 ```
+
+`/replicate`、`/rep` 都声明了 `input.attachments`，所以**附件不会被拒**：只带附件、不带路径时，命令自己把附件读出来落成 `attachments/paste-*.png` 再复刻。路径和附件同时给时以路径为准。
 
 命令行等价：
 
@@ -341,6 +344,15 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 
 ## 版本与发布
 **0.1.51**：复刻内核二轮——06 改肤色连通域 + 主体启发式（脸/发/上装/下装/手/道具）+ 主体剪影 underlay（按区域平均色）；07 按 tone map 拆 3 个暗部层；笔迹加 `linkStrokes` 收笔/起笔衔接；`--target 0.95` 自动加笔数/缩 step 收敛；flat 判型/管线补测试并改用色阶连通域出块；10/12/13 标 `approx`（CLI 打 `~近似`）。工程：组 opacity 改整组 buffer 后乘一次；`export` 支持 SVG / 逐层 PNG / 分层 PSD；CLI 与 `/replicate` 补 `--target`/`--rounds`/`--rect`/`--formats`；`doc.json` 按层分文件（`layers/<id>.json`，哈希命中不重写）。
+
+> 0.1.51 发布前修的三处（自查发现，psd-tools 完整解析才暴露）：
+> ① 层记录 bbox 原来是 4 个 **int16**，规范是 4 个 **int32**——每层少 8 字节，整份层信息错位，Photoshop / psd-tools 一读就炸（`Invalid data section size`）；
+> ② 合成图 Image Data 段要**先写完所有通道的行长度表，再写通道数据**，原来按「长度表+数据」逐通道交替，从第二通道起错位（蓝通道读成 0）；header 声明 4 通道就必须写满 4 个；
+> ③ Pascal 层名字段是单字节编码，中文必乱码——ASCII 位放安全名，真名走附加块 `luni`（Unicode Layer Name, UTF-16BE）。
+> 现在 `psd-tools 1.27` 能完整读：20 层、bbox 正确、multiply/screen/overlay/linear-dodge 都在、合成 RGB 三通道都有值。
+>
+> 同一轮：`/replicate` 与 `/rep` 声明 `input.attachments: true`，支持「拖图进输入框 + 一条命令」直接复刻（此前会弹「不接受附件」）。
+
 
 **0.1.50**：输入框斜杠命令 `/replicate`（简写 `/rep`）。这是宿主 `ctx.commands` 的命令面：命令直接对 agent 执行，**不产生模型消息、不耗 token**，所以不用等模型理解你在说什么。带参数解析（路径加不加引号都行、`--style` / `--strokes` / `--step` / `--rect x,y,w,h` / `--autofix` / `--no-check`），跑完把判型依据、层数笔数、两个覆盖率、自检、耗时、下一步直接渲染在会话里。新增 `tools/command-test.mjs`（注册面 / 空参数用法 / 引号空格路径 / 坏路径报错 / 参数解析，五组断言）。
 

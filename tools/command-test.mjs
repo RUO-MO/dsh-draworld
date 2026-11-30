@@ -8,6 +8,7 @@ import { apply } from '../index.js';
 
 const ref = process.argv[2] || path.join(process.cwd(), '参考图-线稿3.png');
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'draworld-cmd-'));
+const refBytes = fs.readFileSync(path.resolve(ref));
 
 let definition = null;
 const registered = [];
@@ -21,6 +22,10 @@ const services = {
       registered.push(def);
       return () => {};
     },
+  },
+  // 模拟附件服务：命令只拿到 ref，readImage 才给字节
+  attachments: {
+    readImage: async (refObj) => ({ ref: refObj, data: new Uint8Array(refBytes) }),
   },
 };
 
@@ -42,7 +47,7 @@ const main = registered.find((d) => d.name === 'replicate');
 // 2) 无参数 → 用法
 const usage = await main.handler({ rawInput: '   ' });
 assert.equal(usage.kind, 'success');
-assert.match(usage.text, /用法：\/replicate/);
+assert.match(usage.text, /用法：/);
 console.log('✓ 空参数给用法');
 
 // 3) 带空格路径 + 引号
@@ -66,6 +71,21 @@ assert.equal(auto.kind, 'success');
 const rectHit = /\d+ 笔/.test(auto.text);
 assert.ok(rectHit, '应报告笔数');
 console.log('✓ --path / --rect / --strokes / --step 解析通过');
+
+// 6) 附件：不带路径，只拖图进来（/rep 那张截图里的用法）
+assert.equal(main.input.attachments, true, '命令必须声明 input.attachments，否则输入框会拒绝附件');
+const viaAtt = await main.handler({
+  rawInput: '  ',
+  attachments: [{ type: 'image', attachment: { attachmentId: 'sha256:test', mediaType: 'image/png', bytes: refBytes.length, width: 1080, height: 1440 } }],
+});
+assert.equal(viaAtt.kind, 'success', `附件复刻应成功：${viaAtt.text}`);
+assert.match(viaAtt.text, /复刻完成/);
+const pastedDir = path.join(workDir, 'attachments');
+assert.ok(fs.existsSync(pastedDir), '附件应该被落盘到 attachments/');
+const pasted = fs.readdirSync(pastedDir).filter((f) => f.startsWith('paste-'));
+assert.ok(pasted.length >= 1, '应该有一个 paste-*.png');
+console.log(`✓ 附件直接复刻（落盘 ${pasted[0]}）`);
+console.log(viaAtt.text.split('\n').map((l) => '    ' + l).join('\n'));
 
 dispose();
 fs.rmSync(workDir, { recursive: true, force: true });

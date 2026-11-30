@@ -1609,6 +1609,9 @@ async function buildPsd(mod, doc, baseDir, transparent) {
   const u16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16BE(v & 0xffff); return b; };
   const i16 = (v) => { const b = Buffer.alloc(2); b.writeInt16BE(v); return b; };
   const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32BE(v >>> 0); return b; };
+  // 层记录的 bbox 是 4 个 int32（top/left/bottom/right），不是 int16——
+  // 之前按 int16 写，每个层记录少 8 字节，整份层信息错位，psd-tools 一读就炸。
+  const i32 = (v) => { const b = Buffer.alloc(4); b.writeInt32BE(v | 0); return b; };
   const packRow = (row) => {
     const out = [];
     let i = 0;
@@ -1667,10 +1670,21 @@ async function buildPsd(mod, doc, baseDir, transparent) {
   const layerBuffers = [];
   for (const item of items) {
     const channels = [rleChannel(item.surf.data, 0, W * 4), rleChannel(item.surf.data, 1, W * 4), rleChannel(item.surf.data, 2, W * 4), rleChannel(item.surf.data, 3, W * 4)];
-    const name = Buffer.from(String(item.layer.name || "layer"), "utf8").slice(0, 255);
+    const rawName = String(item.layer.name || "layer");
+    // Pascal 名字段在 PSD 里是单字节编码，中文写进去必乱码：ASCII 位放安全名，
+    // 真名走附加块 'luni'（Unicode Layer Name，UTF-16BE）。
+    const asciiName = rawName.replace(/[^\x20-\x7e]/g, "?").slice(0, 255);
+    const name = Buffer.from(asciiName, "ascii");
     const namePad = Buffer.concat([Buffer.from([name.length]), name, Buffer.alloc((4 - ((name.length + 1) % 4)) % 4)]);
-    const extra = Buffer.concat([u32(0), u32(0), namePad]);
-    const recParts = [i16(0), i16(0), i16(H), i16(W), u16(4)];
+    const uni = Buffer.from(rawName, "utf16le");
+    if (uni.length >= 2 && uni.length % 2 === 0) uni.swap16();
+    let luni = Buffer.concat([
+      Buffer.from("8BIM", "ascii"), Buffer.from("luni", "ascii"),
+      u32(4 + uni.length), u32(rawName.length), uni,
+    ]);
+    while (luni.length % 4 !== 0) luni = Buffer.concat([luni, Buffer.alloc(1)]);
+    const extra = Buffer.concat([u32(0), u32(0), namePad, luni]);
+    const recParts = [i32(0), i32(0), i32(H), i32(W), u16(4)];
     for (let c = 0; c < 4; c += 1) recParts.push(i16(c === 3 ? -1 : c), u32(channels[c].length));
     recParts.push(Buffer.from("8BIM", "ascii"), Buffer.from(item.key.padEnd(4, " ").slice(0, 4), "ascii"), Buffer.from([item.opacity, 0, 0, 0]), u32(extra.length), extra);
     layerBuffers.push({ record: Buffer.concat(recParts), channels });
@@ -1680,7 +1694,9 @@ async function buildPsd(mod, doc, baseDir, transparent) {
   for (const lb of layerBuffers) for (const c of lb.channels) layerInfoBody.push(c);
   const layerInfo = Buffer.concat(layerInfoBody);
   const layerMask = Buffer.concat([u32(layerInfo.length + 8), u32(layerInfo.length), layerInfo, u32(0)]);
-  // 合成图：RGB 三通道 RLE；透明导出也放到白底上（PSD 合成层不支持 alpha）
+  // 合成图：Image Data 段。规范要求先把「全部通道」的行长度表依次写完，再写通道数据；
+  // 之前是每个通道「长度表+数据」交替，解析器从第二个通道起就错位（蓝通道读成 0）。
+  // header 声明 4 通道，这里就必须写满 4 个（A 全 255）。
   const full = await mod.rasterDoc(doc, { resolve: (f) => path.resolve(baseDir, f) });
   const comp = Buffer.alloc(W * H * 4, 255);
   for (let i = 0; i < W * H; i += 1) {
@@ -1688,17 +1704,19 @@ async function buildPsd(mod, doc, baseDir, transparent) {
     for (let c = 0; c < 3; c += 1) comp[i * 4 + c] = Math.round(full.data[i * 4 + c] * a + 255 * (1 - a));
     comp[i * 4 + 3] = 255;
   }
-  const compParts = [u16(1)];
-  for (let c = 0; c < 3; c += 1) {
+  const compRows = [];
+  for (let c = 0; c < 4; c += 1) {
     const rows = [];
     for (let y = 0; y < H; y += 1) {
       const row = new Uint8Array(W);
       for (let x = 0; x < W; x += 1) row[x] = comp[(y * W + x) * 4 + c];
       rows.push(packRow(row));
     }
-    for (const r of rows) compParts.push(u16(r.length));
-    for (const r of rows) compParts.push(Buffer.from(r));
+    compRows.push(rows);
   }
+  const compParts = [u16(1)];
+  for (const rows of compRows) for (const r of rows) compParts.push(u16(r.length));
+  for (const rows of compRows) for (const r of rows) compParts.push(Buffer.from(r));
   const header = Buffer.concat([
     Buffer.from("8BPS", "ascii"), u16(1), Buffer.alloc(6), u16(4), u32(H), u32(W), u16(8), u16(3),
     u32(0), u32(0), layerMask, Buffer.concat(compParts),
@@ -2053,6 +2071,8 @@ export function apply(ctx, config = {}) {
   let webServer = ctx.get ? ctx.get("webServer") : ctx.webServer;
   // 输入框斜杠命令服务（/replicate）。和上面几个一样是懒注入，先 get 碰运气。
   let commands = ctx.get ? ctx.get("commands") : ctx.commands;
+  // 附件服务：命令带图片进来时，字节存在这里，命令只拿到 ref，要 readImage 才拿得到内容。
+  let attachmentStore = ctx.get ? ctx.get("attachments") : ctx.attachments;
   const rootDir = path.resolve(config.dir || path.join(process.cwd(), ".dsh-draworld"));
   const paths = new PathSettings(rootDir);
   let dir = paths.values.cacheDir;
@@ -4487,6 +4507,11 @@ export function apply(ctx, config = {}) {
       mountCommands();
     });
   }
+  if (!attachmentStore && typeof ctx.inject === "function") {
+    ctx.inject(["attachments"], (scope) => {
+      attachmentStore = (scope && scope.attachments) || (scope && scope.get ? scope.get("attachments") : null);
+    });
+  }
 
   if (webServer) mount();
   else if (typeof ctx.inject === "function") {
@@ -4548,13 +4573,43 @@ export function apply(ctx, config = {}) {
   };
 
   const REPLICATE_USAGE = [
-    "用法：/replicate <参考图绝对路径> [--style paint|flat|lineart|anime] [--strokes 6000] [--step 8] [--target 0.95] [--rounds 3] [--rect x,y,w,h] [--autofix] [--no-check]",
+    "用法：把参考图直接拖进输入框，再打 /replicate（推荐，不用记路径）。",
+    "也可以写路径：/replicate <参考图绝对路径> [--style paint|flat|lineart|anime] [--strokes 6000] [--step 8] [--target 0.95] [--rounds 3] [--rect x,y,w,h] [--autofix] [--no-check]",
     "例：/replicate \"D:\\DATA\\DOUBAOdata\\约稿任务沟通 (2).png\"",
     "路径带空格要加引号；不带引号会拼成一条路径。",
   ].join("\n");
 
-  const replicateCommandHandler = async ({ rawInput }) => {
+  /** 把「输入框里粘贴/拖进来的图」落成本机文件：命令只拿到附件 ref，字节要 readImage 才拿得到。 */
+  const attachmentToFile = async (attachments) => {
+    const list = Array.isArray(attachments) ? attachments : [];
+    const block = list.find((a) => a && a.type === "image" && a.attachment);
+    if (!block) return null;
+    const store = attachmentStore || (ctx.get ? ctx.get("attachments") : null);
+    if (!store || typeof store.readImage !== "function") throw new Error("附件服务不可用，读不到这张图");
+    const stored = await store.readImage(block.attachment);
+    const raw = stored && (stored.data || stored.bytes);
+    const bytes = raw instanceof Uint8Array ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength) : Buffer.from(raw || []);
+    if (!bytes.length) throw new Error("附件读出来是空的");
+    const mediaType = String((block.attachment && block.attachment.mediaType) || "image/png");
+    const ext = /jpe?g/.test(mediaType) ? ".jpg" : (/webp/.test(mediaType) ? ".webp" : (/gif/.test(mediaType) ? ".gif" : ".png"));
+    const outDir = path.join(dir, "attachments");
+    mkdirSync(outDir, { recursive: true });
+    const file = path.join(outDir, `paste-${Date.now()}${ext}`);
+    writeFileSync(file, bytes);
+    return file;
+  };
+
+  const replicateCommandHandler = async ({ rawInput, attachments }) => {
     const opts = parseReplicateLine(rawInput);
+    if (!opts.path) {
+      let pasted = null;
+      try {
+        pasted = await attachmentToFile(attachments);
+      } catch (err) {
+        return { kind: "error", text: `读附件失败：${(err && err.message) || err}` };
+      }
+      if (pasted) opts.path = pasted;
+    }
     if (!opts.path) return { kind: "success", text: REPLICATE_USAGE };
     if (!definition || typeof definition.execute !== "function") {
       return { kind: "error", text: "画界还没就绪（paint_canvas 未注册）：先打开右栏「画界」面板，或稍等一秒再发一次。" };
@@ -4591,13 +4646,13 @@ export function apply(ctx, config = {}) {
       {
         name: "replicate",
         description: "用画界把一张参考图复刻成可编辑笔迹（判型→管线→自检，一条命令出成品）",
-        input: { hint: '<参考图绝对路径> [--style paint|flat|lineart] [--strokes N] [--rect x,y,w,h]' },
+        input: { hint: '把参考图拖进来直接发；或写路径 <参考图绝对路径> [--style paint|flat|lineart] [--strokes N] [--target 0.95] [--rect x,y,w,h]', attachments: true },
         handler: replicateCommandHandler,
       },
       {
         name: "rep",
-        description: "同 /replicate（简写）",
-        input: { hint: '<参考图绝对路径>' },
+        description: "同 /replicate（简写，可以带附件图）",
+        input: { hint: '拖图进来直接发；或写 <参考图绝对路径>', attachments: true },
         handler: replicateCommandHandler,
       },
     ];
