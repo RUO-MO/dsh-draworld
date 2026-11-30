@@ -1230,22 +1230,18 @@ export async function rasterDoc(doc, opts = {}) {
     maskCache.set(id, mask);
     return mask;
   };
-  for (const layer of doc.layers || []) {
-    if (layer.visible === false) continue;
-    const group = layer.groupId ? groups.get(layer.groupId) : null;
-    if (group && group.visible === false) continue;
-    const groupOpacity = group ? Math.max(0, Math.min(1, Number(group.opacity) === undefined ? 1 : Number(group.opacity))) : 1;
+  const renderLayerInto = async (dst, layer) => {
+    if (layer.visible === false) return;
     const lo = Math.max(0, Math.min(1, Number(layer.opacity) === undefined ? 1 : Number(layer.opacity)));
-    const opacity = lo * groupOpacity;
-    if (opacity <= 0) continue;
+    if (lo <= 0) return;
     if (layer.role === "grade" && layer.grade) {
-      applyGrade(out, layer.grade);
-      continue;
+      applyGrade(dst, layer.grade);
+      return;
     }
-    const special = (layer.blend && layer.blend !== "normal") || layer.clipTo || layer.hue || (layer.image && opacity < 1) || (layer.role === "base" && lineLayer);
+    const special = (layer.blend && layer.blend !== "normal") || layer.clipTo || layer.hue || (layer.image && lo < 1) || (layer.role === "base" && lineLayer);
     if (!special) {
-      await drawLayerSurface(out, layer, { resolve: opts.resolve, withImages, alphaScale: opacity });
-      continue;
+      await drawLayerSurface(dst, layer, { resolve: opts.resolve, withImages, alphaScale: lo });
+      return;
     }
     const buf = makeSurface(w, h);
     await drawLayerSurface(buf, layer, { resolve: opts.resolve, withImages, alphaScale: 1 });
@@ -1260,7 +1256,36 @@ export async function rasterDoc(doc, opts = {}) {
       const lineMask = await maskOf(lineLayer.id);
       if (lineMask) avoidSurface(buf, lineMask);
     }
-    compositeSurface(out, buf, opacity, layer.blend || "normal");
+    compositeSurface(dst, buf, lo, layer.blend || "normal");
+  };
+
+  const layers = doc.layers || [];
+  let i = 0;
+  while (i < layers.length) {
+    const layer = layers[i];
+    const group = layer.groupId ? groups.get(layer.groupId) : null;
+    if (group && group.visible === false) {
+      const gid = group.id;
+      i += 1;
+      while (i < layers.length && layers[i].groupId === gid) i += 1;
+      continue;
+    }
+    const groupOpacity = group ? Math.max(0, Math.min(1, Number(group.opacity) === undefined ? 1 : Number(group.opacity))) : 1;
+    // 组 opacity 必须对「整组合成结果」乘一次，不能逐层乘（逐层会偏淡）
+    if (group && groupOpacity < 1) {
+      const gid = group.id;
+      const groupSurf = makeSurface(w, h);
+      let j = i;
+      while (j < layers.length && layers[j].groupId === gid) {
+        if (layers[j].visible !== false) await renderLayerInto(groupSurf, layers[j]);
+        j += 1;
+      }
+      compositeSurface(out, groupSurf, groupOpacity, "normal");
+      i = j;
+      continue;
+    }
+    await renderLayerInto(out, layer);
+    i += 1;
   }
   return out;
 }

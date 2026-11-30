@@ -183,7 +183,7 @@ https://github.com/RUO-MO/dsh-draworld
 | `import` | 本机图片或 dataUrl 导入成最底层；落位用 `placement=contain/cover/stretch`（旧的 `fit` 字符串仍兼容） |
 | `canvas` | 改尺寸（16~4096）与背景 |
 | `new` | 另起一幅：可先 `save` 存当前，或给 `path`/`dataUrl` 按图建画布 |
-| `export` | 把最新渲染另存 PNG（`path` 给路径、`transparent=true` 取透明底）；**面板没开时宿主用 `rasterDoc` 自己画一遍再导出（0.1.40 起）**，不再等前端回传 |
+| `export` | 导出 `format=png/svg/pngs/psd/all`：PNG、分层矢量 SVG、逐层 PNG 序列（含 composite）、分层 PSD（4 通道 RLE）；`transparent=true` 取透明底（PSD 合成层白底）；**面板没开时宿主用 `rasterDoc` 自己画一遍再导出** |
 | `undo` / `redo` | 按全局顺序撤/恢复最近 N 笔 |
 | `clear` | 清空整幅；带 `layer` 只清那层（`all`/`*` 等同整幅） |
 
@@ -210,11 +210,11 @@ https://github.com/RUO-MO/dsh-draworld
   | `moveLayer` | 把层移进某组（`layer` + `groupId` + 可选 `index` 组内第几位） |
 
 - **组路径**：`layer="线稿/精线稿"`、`layer="色稿:铺光"` 都能直接定位到组内那一层；不存在的组内层会按路径建在该组里。
-- **组不透明度**：当前是**逐层乘**（组内每层 alpha × 组 opacity）。组内只有一层时与 PS 完全一致；多层时会比「整组合成后再乘」略淡——整组 buffer 合成留到下一版。
+- **组不透明度**：`opacity<1` 的组先画进组 buffer，再对整组结果乘一次——多层不会越乘越淡；`opacity=1` 时直通合成，保持跨组 multiply 语义。
 - **面板**：组头 = 折叠 / 组显隐 / 名称·层数 / `⋯`（组不透明度滑杆、改名、上移、下移、删组）；层可以拖到组头上换组，也能拖到别的层上落到同一组；底部 `＋ 组` 新建自定义组。
 - **ready**：`action=doc` 每层带 `ready`（有笔迹或有图），模型能直接看出哪层已经有人/算法填过。
 
-**五步 paint → v3 层**：`base→固有色平铺(base)`、`block→一级暗部(shadow1·multiply)`、`blend→二级暗部(shadow2·multiply)`、`edge→精线稿(line·multiply)`、`accent→高光(highlight·screen)`。层序由 role 决定，不再依赖 append 顺序。
+**paint → v3 层**：`base→固有色(06a–e + underlay)`、`block→一级暗部(shadow1 × 3 个 tone 档)`、`blend→二级暗部(shadow2)`、`edge→精线稿(line)`、`accent→高光(highlight)`，另有 sketch/lineColor/occlusion/lightblock/texture/iridescent/atmosphere/grade。层序由 role 决定，不再依赖 append 顺序。
 
 **复刻只要一条命令**（不用自己拼 copy / trace / compare / fix）：
 
@@ -228,12 +228,12 @@ DSH 输入框里直接打（推荐，最快，不进模型消息）：
 命令行等价：
 
 ```
-node tools/replicate.mjs --ref 参考图.png --out 成品.png
+node tools/replicate.mjs --ref 参考图.png --out 成品.png --target 0.95 --formats png,svg,psd
 ```
 
 或让模型调 `paint_canvas action=replicate path="D:\ref\xxx.png"`。
 
-`/replicate` 的参数：`--style paint|flat|lineart|anime`、`--strokes N`、`--step N`、`--rect x,y,w,h`（只复刻局部）、`--autofix`、`--no-check`。路径带空格加引号，不加引号也会整段拼成一条路径。
+`/replicate` 的参数：`--style paint|flat|lineart|anime`、`--strokes N`、`--step N`、`--target 0.95`（自动加笔/缩 step 收敛）、`--rounds N`、`--rect x,y,w,h`（只复刻局部）、`--autofix`、`--no-check`。CLI 还有 `--formats png,svg,pngs,psd`。路径带空格加引号，不加引号也会整段拼成一条路径。
 
 它一次跑完：按图建画布 → 参考图压成最底图片层 → **判型** → 对应管线 → 关层自检 → diff，打印一份报告（判型依据、层数、笔数、整幅/墨迹两种覆盖率、ΔE、下一步建议）。
 
@@ -245,7 +245,7 @@ node tools/replicate.mjs --ref 参考图.png --out 成品.png
 | 量化色数 ≤ 14 且边缘密度 < 14% | `flat` — 平涂色块 |
 | 其余 | `paint` — 14 层栈 |
 
-参数只有几个：`--ref` 必填；`--style auto|paint|flat|lineart` 强制覆盖判型；`--strokes 4000` 总笔数（paint）；`--step 10` 笔距；`--autofix` 让线稿/平涂自动补漏；`--no-check` 跳过自检；`--out` 成品路径。
+参数只有几个：`--ref` 必填；`--style auto|paint|flat|lineart` 强制覆盖判型；`--strokes 4000` 总笔数（paint）；`--step 10` 笔距；`--target 0.95` 收敛目标（相对墨迹覆盖率）；`--rounds 3`；`--autofix` 让线稿/平涂自动补漏；`--no-check` 跳过自检；`--out` 成品路径；`--formats png,svg,pngs,psd`。
 
 **覆盖率要看两个数**：整幅覆盖率会被白底稀释（白底 78% 的线稿，画满也只有 22%），所以报告同时给 `coveragePct`（整幅）和 `inkCoveragePct`（相对参考图非白区域）。判断"画够没有"看后者。
 
@@ -262,8 +262,8 @@ node tools/replicate.mjs --ref 参考图.png --out 成品.png
 | 03 | 精线稿 `line` | 色阶边界短硬笔，ΔL/Δchroma 过线才描 | multiply |
 | 04 | 线稿上色 `lineColor` | 复用 03 线形、取原图局部色；`clipTo: role:line` + `lockAlpha` | normal |
 | 05 | 闭塞线 `occlusion` | tone map 比固有色暗 35+ 的窄缝，短笔 | multiply |
-| 06a–e | 固有色 `base` 五部件 | 皮肤/头发/上装/下装/道具，色阶连通域 + 位置启发式拆分；大色块 fill + 覆盖率贪心 | normal |
-| 07 | 一级暗部 `shadow1` | 结构张量方向场上的中大笔，只画 tone<−4 的暗区 | multiply |
+| 06a–f | 固有色 `base` | 先 24 块粗色块 underlay 兜剪影；再按肤色连通域 + 暗色/位置/上下半身拆 脸/头发/上装/下装/手/道具；大色块 fill + 覆盖率贪心 | normal |
+| 07 | 一级暗部 `shadow1` | 按 tone map 拆 **浅/中/深 3 层**（−4/−13/−28 起），各自笔宽/笔压/透明度；结构张量方向场 | multiply |
 | 08 | 二级暗部 `shadow2` | 更深的明暗交界（tone<−8），小笔补 | multiply |
 | 09 | 铺光大关系 `lightblock` | 亮区（tone>8）宽笔、低透明度 | overlay |
 | 10 | 材质纹理 `texture` | 程序纸纹碎笔，`clipTo: role:base` | normal |
@@ -272,7 +272,7 @@ node tools/replicate.mjs --ref 参考图.png --out 成品.png
 | 13 | 氛围光效 `atmosphere` | 画面边缘大范围宽笔 | overlay |
 | 14 | 调色调整 `grade` | 参数化 brightness/contrast/saturation/hue，不产生笔迹 | — |
 
-14 层全部由 `role` 决定 z 高度与默认 blend；`paintStages` 可只跑其中几步（默认全跑）。09/10/12/13 是近似层，觉得过头就用 `paintStages` 关掉或调 `maxStrokes`。方向场是结构张量 `J=[Ix²,IxIy;IxIy,Iy²]` 平滑后取主轴再旋 90°，所以笔触沿形体/等色线走。
+14 层全部由 `role` 决定 z 高度与默认 blend；`paintStages` 可只跑其中几步（默认全跑）。09/10/12/13 标了 `approx:true`：10 是从原图取色的程序纸纹、12 是色相渐变、13 是边缘色光，**不是真花纹/真镭射膜**；CLI 会打 `~近似`，觉得过头就用 `paintStages` 关掉。方向场是结构张量 `J=[Ix²,IxIy;IxIy,Iy²]` 平滑后取主轴再旋 90°，所以笔触沿形体/等色线走。
 
 **自检**：`action=check`（面板图层栏也有「自检」按钮）逐层隐藏做 diff，返回每层 `impactPct`、06 固有色覆盖率和警告（变化 >35% 的层建议拆；06 <85% 先别进高光/纹理）。
 
@@ -340,16 +340,19 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.1.51**：复刻内核二轮——06 改肤色连通域 + 主体启发式（脸/发/上装/下装/手/道具）+ 主体剪影 underlay（按区域平均色）；07 按 tone map 拆 3 个暗部层；笔迹加 `linkStrokes` 收笔/起笔衔接；`--target 0.95` 自动加笔数/缩 step 收敛；flat 判型/管线补测试并改用色阶连通域出块；10/12/13 标 `approx`（CLI 打 `~近似`）。工程：组 opacity 改整组 buffer 后乘一次；`export` 支持 SVG / 逐层 PNG / 分层 PSD；CLI 与 `/replicate` 补 `--target`/`--rounds`/`--rect`/`--formats`；`doc.json` 按层分文件（`layers/<id>.json`，哈希命中不重写）。
+
 **0.1.50**：输入框斜杠命令 `/replicate`（简写 `/rep`）。这是宿主 `ctx.commands` 的命令面：命令直接对 agent 执行，**不产生模型消息、不耗 token**，所以不用等模型理解你在说什么。带参数解析（路径加不加引号都行、`--style` / `--strokes` / `--step` / `--rect x,y,w,h` / `--autofix` / `--no-check`），跑完把判型依据、层数笔数、两个覆盖率、自检、耗时、下一步直接渲染在会话里。新增 `tools/command-test.mjs`（注册面 / 空参数用法 / 引号空格路径 / 坏路径报错 / 参数解析，五组断言）。
 
 **0.1.49**：把 `tools/replicate.mjs` 打进 npm 包（`files` 补一项）。0.1.48 只打了插件本体，从 registry 装下来的副本里没有这条 CLI；现在 `node node_modules/@xenra/dsh-draworld/tools/replicate.mjs --ref …` 也能直接跑，插件内的 `action=replicate` 不受影响。
 
 **0.1.48**：复刻加单一入口——`action=replicate`（给 path 就建画布→导入→判型→跑管线→自检→diff）与 `tools/replicate.mjs` 一条 CLI 命令出成品。判型按「彩色像素占比 + 白底占比 + 量化色数 + 边缘密度」三选一（lineart / flat / paint），采样 20 万点约 30ms。报告新增 `inkCoveragePct`（相对参考图非白区域的覆盖率）——整幅覆盖率会被白底稀释，白底 78% 的线稿画满也只有 22%。顺手修 `copy` 线稿路径的 `maxLines` 默认 160 → 2400、`minLength` 16 → 8（原来 160 条只够画个记号，覆盖率只有 2%）。`replicate` 支持 `rect` 只复刻局部、`autoFix` 自动补漏、`autoCheck=false` 跳过自检。PROTOCOL 把这条命令提到了最前面。
-eplicate 支持 
 
 **0.1.47**：修「装了新版但界面还说已是最新」——`localVersion` 原来在进程启动时算一次就冻住（`readLocalVersion()` 读插件目录的 `package.json`），运行中 pnpm/npm 覆盖了副本它也不认；改成每次 `checkUpdate` 都重新读。顺带把定时检查从 **6 小时缩到 30 分钟**，发版后最多半小时就能在界面上看到，不用重启。`/canvas-api/update` 现在回报的 `local` 永远是当前磁盘上的真实版本。
 
 **0.1.46**：图层组从「固定 5 个壳」升级成真组——`groups[]` 顺序即 z 序、自定义组可增删改序、层可跨组移动与组内重排，`layers[]` 保持「同组连续」不变式（迁移与重载都守住）；新增 `action=group`（list/add/set/remove/move/moveLayer）与 `/op` 的 `group.*` / `layer.move`；`layer()` 支持 `组/层`、`组:层` 路径；骨架组禁止删除，删自定义组时 `force` 把层并到相邻组；面板组头加 `⋯`（组不透明度、改名、上移、下移、删组）、层拖拽换组、底部 `＋ 组`；新增 `tools/group-test.mjs`。
+
+
 
 **0.1.45**：paint 补齐 14 层栈——01 构图草稿、02 透视空层、03 精线稿、04 线稿上色（clipTo line + lockAlpha）、05 闭塞线、06a–e 固有色五部件、07/08 两级暗部（tone map）、09 铺光、10 程序纹理、11 高光（clipTo base）、12 镭射反光（clipTo highlight）、13 氛围、14 调色层；`clipTo` 支持 `role:` 并集；面板加组折叠/组显隐、blend/lockAlpha/hue/clipTo/grade 控件与「自检」；新增 `action=check` 与 `/canvas-api/check`。
 
@@ -383,8 +386,8 @@ eplicate 支持
 - 宿主侧只吃 8bit PNG（不带调色板、不隔行、不是 16bit）；JPEG／WebP 会先转临时 PNG 再读，转出来的尺寸与原图一致，但色彩按系统解码器的默认色彩空间算。
 - 线宽沿法线量、上限 16px：极粗的块面会被量宽，此时给 `size` 或用 `splitLines` 把它单独分到「粗线」层。
 - `trace` 抽的是「墨迹边界」不是中心线：线很粗或图很糊时，描出来会略微偏外；`tolerance` 给到 2~4 通常能压成一条线。
-- v3 图层栈目前做到「组 + role + blend/clipTo/lockAlpha/hue」与层缓冲合成：面板还没有组折叠 UI、06 部件拆分（06a–06e）、10/12/13 加密层、09 铺光、14 参数化调色，也没有「关层自检 / 草稿可见检测」。
-- 文档体积仍是整份 `doc.json`（没有按层分文件），14 层 × 数百笔时写盘会变慢；空层已不写 `strokes`，但分文件留到下一版。
+- v3 14 层已落，但 02 透视仍是空层；06 是经典 CV 分割（肤色连通域 + 位置启发式），会拆错；10/12/13 是 `approx` 近似；PSD 的 clipTo/hue 不写成 PSD 原生效果，只烘焙到该层像素（组 opacity 会乘进层 opacity）。
+- 文档已按层分文件：主 `doc.json` 只存元数据，笔迹在 `layers/<id>.json`；保存时按层哈希只重写变化的层。快照仍是整份 JSON，所以大文档的 snapshot 会偏大。
 - `copy style=paint` 的铺底默认 120 块、上限 400 块；极复杂彩稿可能到不了 95% 覆盖率，纯白袍/高光区本来就不计面积。重跑某一步会先 snapshot 再清空同名层，手画的笔迹要另存或改层名。
 - 会话绑定对「打开画界之后」的请求生效；attach 成功的那一轮如果看不到 `paint_canvas`，它会在**下一轮**工具表里出现（运行中的 agent 不会动态长出新工具），这一轮可以先用 `/canvas-api/*` 顶着。`POST /attach` 的回报里带 `note` 说明。
 - 界面代码改动后需要刷新一次页面才会生效；宿主代码改动需要停用再启用插件。

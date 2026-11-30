@@ -174,12 +174,12 @@ const roleIndex = (role) => {
 const blendOfRole = (role) => ROLE_BLEND[role] || "normal";
 // paint 五步 → v3 图层栈
 const PAINT_STAGE_ROLE = {
-  base: "base", block: "shadow1", blend: "shadow2", edge: "line", accent: "highlight",
+  base: "base", block: "shadow1", block1: "shadow1", block2: "shadow1", block3: "shadow1", blend: "shadow2", edge: "line", accent: "highlight",
   sketch: "sketch", lineColor: "lineColor", occlusion: "occlusion", lightblock: "lightblock",
   texture: "texture", iridescent: "iridescent", atmosphere: "atmosphere", grade: "grade",
 };
 const PAINT_STAGE_NAME = {
-  base: "固有色平铺", block: "一级暗部", blend: "二级暗部", edge: "精线稿", accent: "高光",
+  base: "固有色平铺", block: "一级暗部", block1: "一级暗部-浅", block2: "一级暗部-中", block3: "一级暗部-深", blend: "二级暗部", edge: "精线稿", accent: "高光",
   sketch: "构图草稿", lineColor: "线稿上色", occlusion: "闭塞线", lightblock: "铺光大关系",
   texture: "材质纹理", iridescent: "镭射反光", atmosphere: "氛围光效", grade: "调色调整",
 };
@@ -314,6 +314,7 @@ function migrateDoc(parsed = {}) {
       blend,
       clipTo: typeof layer.clipTo === "string" && layer.clipTo ? layer.clipTo : null,
       lockAlpha: layer.lockAlpha === true,
+      approx: layer.approx === true,
       hue: Number.isFinite(hueNum) ? Math.max(-180, Math.min(180, Math.round(hueNum))) : 0,
       grade: layer.grade && typeof layer.grade === "object"
         ? {
@@ -393,7 +394,9 @@ const PROTOCOL = `**要复刻一张图，第一条命令就用它，不要自己
 
 它一次做完：按图建画布 → 把参考图压成最底图片层 → 判型（白底线稿→lineart、平涂→flat、其余→paint 14 层栈）→ 跑对应管线 → 关层自检 → 出 diff 覆盖率，返回 \`style / detect / layers / metrics / check / next\`。
 要改精度只动两个数：\`paintStep\`（笔距，默认 10，越小越密）、\`maxStrokes\`（总笔数，默认 4000，paint 才生效）。
+要它自己跑到达标：\`target=0.95 maxRounds=3\`（按相对墨迹覆盖率，自动加笔/缩 step 重跑）；\`rect=[x,y,w,h]\` 只复刻局部。
 \`style=paint|flat|lineart\` 可强制不走判型；\`autoFix=true\` 让线稿/平涂自动补漏；\`autoCheck=false\` 跳过自检省时间。
+导出要分层：\`action=export format=svg|pngs|psd|all\`（SVG 矢量、逐层 PNG、分层 PSD）；面板没开也能导。
 只有它跑完还觉得不够，才用下面的手工手段（view / ref / pick / trace / fill / compare / snapshot）。
 
 **输入框里也有斜杠命令，同名同参数，不进模型消息、不耗 token：**
@@ -455,6 +458,13 @@ const PROTOCOL = `**要复刻一张图，第一条命令就用它，不要自己
 
 用户也可能同时在画布上画，所以落笔前先 doc 看一眼版本，必要时以最新内容为准。`;
 
+/** 轻量字符串哈希：按层分文件时判断这层笔迹有没有变，没变就不重写。 */
+function hashString(str) {
+  let h = 5381;
+  for (let i = 0; i < str.length; i += 1) h = ((h << 5) + h) ^ str.charCodeAt(i);
+  return (h >>> 0).toString(16);
+}
+
 /** 每个缓存目录只留一份内存文档（见 Document.forDir）。挂在 globalThis 上，插件被重新加载也能复用。 */
 const DOC_REGISTRY = globalThis.__xenraDraworldDocs || new Map();
 globalThis.__xenraDraworldDocs = DOC_REGISTRY;
@@ -464,6 +474,8 @@ class Document {
   constructor(dir) {
     this.dir = dir;
     this.file = path.join(dir, "doc.json");
+    this.layersDir = path.join(dir, "layers");
+    this.layerHashes = new Map();
     this.preview = path.join(dir, "preview.png");
     this.previewAlpha = path.join(dir, "preview-alpha.png");
     this.doc = null;
@@ -573,10 +585,31 @@ class Document {
     }
   }
 
+  /** 按层分文件后，主 doc.json 只存元数据；加载时把 layers/*.json 的笔迹并回内存。 */
+  hydrate(parsed) {
+    if (!parsed || !Array.isArray(parsed.layers)) return parsed;
+    for (const layer of parsed.layers) {
+      if (!layer.file || (Array.isArray(layer.strokes) && layer.strokes.length > 0)) {
+        delete layer.file;
+        continue;
+      }
+      const rel = String(layer.file).replace(/\\/g, "/");
+      if (rel.includes("..")) { delete layer.file; continue; }
+      try {
+        const part = JSON.parse(readFileSync(path.resolve(this.dir, rel), "utf8"));
+        layer.strokes = Array.isArray(part.strokes) ? part.strokes : [];
+      } catch {
+        layer.strokes = [];
+      }
+      delete layer.file;
+    }
+    return parsed;
+  }
+
   load() {
     try {
       const raw = readFileSync(this.file, "utf8");
-      const parsed = JSON.parse(raw);
+      const parsed = this.hydrate(JSON.parse(raw));
       if (parsed && (Array.isArray(parsed.layers) || Array.isArray(parsed.strokes))) {
         this.doc = migrateDoc(parsed);
         this.revision = Number(parsed.revision) || 1;
@@ -599,7 +632,10 @@ class Document {
     const prevAlpha = this.previewAlpha;
     mkdirSync(next, { recursive: true });
     this.dir = next;
+    this.layerHashes.clear();
     this.file = path.join(next, "doc.json");
+    this.layersDir = path.join(next, "layers");
+    this.layerHashes = new Map();
     this.preview = path.join(next, "preview.png");
     this.previewAlpha = path.join(next, "preview-alpha.png");
     if (existsSync(this.file)) {
@@ -622,13 +658,54 @@ class Document {
     } catch {
       /* 素材没搬过去时，渲染会画不出图片，但文档本身不坏 */
     }
+    // 按层分文件的笔迹也一起搬
+    try {
+      const prevLayers = path.join(path.dirname(prevPreview), "layers");
+      if (existsSync(prevLayers)) cpSync(prevLayers, this.layersDir, { recursive: true });
+    } catch {
+      /* 层文件搬不过去时，主文档仍有元数据，但笔迹会缺 */
+    }
     return true;
   }
 
   save() {
     try {
       mkdirSync(this.dir, { recursive: true });
-      const payload = JSON.stringify({ ...this.doc, revision: this.revision });
+      mkdirSync(this.layersDir, { recursive: true });
+      const layerCopies = [];
+      const used = new Set();
+      for (const layer of this.doc.layers || []) {
+        const copy = { ...layer };
+        const strokes = Array.isArray(layer.strokes) ? layer.strokes : [];
+        if (strokes.length > 0) {
+          const safeId = String(layer.id || "layer").replace(/[^A-Za-z0-9_.-]/g, "_");
+          const rel = `layers/${safeId}.json`;
+          const full = path.join(this.dir, rel);
+          const payload = JSON.stringify({ id: layer.id, name: layer.name, strokes });
+          const hash = hashString(payload);
+          if (this.layerHashes.get(layer.id) !== hash || !existsSync(full)) {
+            writeFileSync(full, payload, "utf8");
+            this.layerHashes.set(layer.id, hash);
+          }
+          copy.strokes = [];
+          copy.file = rel;
+          used.add(rel);
+        } else {
+          copy.strokes = [];
+          delete copy.file;
+        }
+        layerCopies.push(copy);
+      }
+      // 删掉已被删除/清空层的旧文件
+      try {
+        for (const name of readdirSync(this.layersDir)) {
+          const rel = `layers/${name}`;
+          if (name.endsWith(".json") && !used.has(rel)) rmSync(path.join(this.layersDir, name), { force: true });
+        }
+      } catch {
+        /* 清理失败不影响主文档 */
+      }
+      const payload = JSON.stringify({ ...this.doc, layers: layerCopies, revision: this.revision });
       const tmp = `${this.file}.tmp`;
       writeFileSync(tmp, payload, "utf8");
       writeFileSync(this.file, payload, "utf8");
@@ -980,6 +1057,7 @@ class Document {
       lockAlpha: opts.lockAlpha === true,
       hue: Number.isFinite(hueNum) ? Math.max(-180, Math.min(180, Math.round(hueNum))) : 0,
       grade: opts.grade && typeof opts.grade === "object" ? opts.grade : undefined,
+      approx: opts.approx === true,
       locked: opts.locked === true,
       strokes: [],
     };
@@ -1026,6 +1104,7 @@ class Document {
     if (patch.clipTo !== undefined) layer.clipTo = typeof patch.clipTo === "string" && patch.clipTo ? patch.clipTo : null;
     if (patch.lockAlpha !== undefined) layer.lockAlpha = patch.lockAlpha === true;
     if (patch.grade !== undefined && patch.grade && typeof patch.grade === "object") layer.grade = patch.grade;
+    if (patch.approx !== undefined) layer.approx = patch.approx === true;
     if (patch.hue !== undefined) {
       const hueNum = Number(patch.hue);
       layer.hue = Number.isFinite(hueNum) ? Math.max(-180, Math.min(180, Math.round(hueNum))) : 0;
@@ -1244,6 +1323,7 @@ class Document {
         lockAlpha: l.lockAlpha === true,
         hue: l.hue || 0,
         grade: l.grade || null,
+        approx: l.approx === true,
         locked: l.locked === true,
         ready,
         strokes: l.strokes.length,
@@ -1468,6 +1548,165 @@ function detectRefStyle(img) {
   };
 }
 
+/** 分层 SVG：保留层名/顺序/混合/透明度；笔迹与填色是矢量，图片层内嵌 base64。 */
+function docToSvg(doc, opts = {}) {
+  const esc = (s) => String(s === undefined || s === null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const W = doc.width || 1024;
+  const H = doc.height || 1024;
+  const bg = String(doc.background || "#ffffff");
+  const blendCss = {
+    multiply: "multiply", screen: "screen", overlay: "overlay", "soft-light": "soft-light", "linear-dodge": "plus-lighter",
+  };
+  const groups = new Map((doc.groups || []).map((g) => [g.id, g]));
+  const parts = [];
+  parts.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`);
+  if (!opts.transparent) parts.push(`<rect width="${W}" height="${H}" fill="${esc(bg)}"/>`);
+  for (const layer of doc.layers || []) {
+    if (layer.visible === false) continue;
+    const group = layer.groupId ? groups.get(layer.groupId) : null;
+    if (group && group.visible === false) continue;
+    const op = (layer.opacity === undefined ? 1 : Number(layer.opacity)) * (group && group.opacity !== undefined ? Number(group.opacity) : 1);
+    const attrs = [`id="layer-${esc(layer.id)}"`, `data-name="${esc(layer.name)}"`, `data-role="${esc(layer.role || "")}"`];
+    if (op !== 1) attrs.push(`opacity="${Math.max(0, Math.min(1, op)).toFixed(3)}"`);
+    const styleParts = [];
+    const mix = blendCss[layer.blend];
+    if (mix) styleParts.push(`mix-blend-mode:${mix}`);
+    if (layer.hue) styleParts.push(`filter:hue-rotate(${Number(layer.hue)}deg)`);
+    if (styleParts.length) attrs.push(`style="${styleParts.join(";")}"`);
+    if (layer.clipTo) attrs.push(`data-clip-to="${esc(layer.clipTo)}"`);
+    parts.push(`<g ${attrs.join(" ")}>`);
+    if (layer.image && layer.image.file) {
+      const file = path.resolve(opts.dir || process.cwd(), layer.image.file);
+      if (existsSync(file)) {
+        const ext = path.extname(file).toLowerCase();
+        const mime = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : (ext === ".webp" ? "image/webp" : "image/png");
+        const b64 = readFileSync(file).toString("base64");
+        parts.push(`<image x="${layer.image.x || 0}" y="${layer.image.y || 0}" width="${layer.image.w || W}" height="${layer.image.h || H}" href="data:${mime};base64,${b64}"/>`);
+      }
+    }
+    for (const s of layer.strokes || []) {
+      if (!s.points || s.points.length < 2 || s.mode === "eraser") continue;
+      if (s.mode === "fill") {
+        const rings = [s.points, ...(s.holes || [])];
+        const d = rings.map((ring) => `M${ring.map((p) => `${Math.round(p[0])},${Math.round(p[1])}`).join("L")}Z`).join(" ");
+        parts.push(`<path d="${d}" fill="${esc(s.color)}" fill-rule="evenodd" opacity="${Number(s.opacity === undefined ? 1 : s.opacity)}"/>`);
+      } else {
+        const pts = s.points.map((p) => `${Math.round(p[0])},${Math.round(p[1])}`).join(" ");
+        parts.push(`<polyline points="${pts}" fill="none" stroke="${esc(s.color)}" stroke-width="${Math.max(0.2, Number(s.size) || 1)}" stroke-opacity="${Number(s.opacity === undefined ? 1 : s.opacity)}" stroke-linecap="round" stroke-linejoin="round"/>`);
+      }
+    }
+    parts.push("</g>");
+  }
+  parts.push("</svg>");
+  return parts.join("\n");
+}
+
+/** 最小分层 PSD：4 通道、RLE、normal/multiply/screen/overlay/soft-light/linear-dodge。 */
+async function buildPsd(mod, doc, baseDir, transparent) {
+  const W = doc.width || 1024;
+  const H = doc.height || 1024;
+  const u16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16BE(v & 0xffff); return b; };
+  const i16 = (v) => { const b = Buffer.alloc(2); b.writeInt16BE(v); return b; };
+  const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32BE(v >>> 0); return b; };
+  const packRow = (row) => {
+    const out = [];
+    let i = 0;
+    while (i < row.length) {
+      let run = 1;
+      while (i + run < row.length && row[i + run] === row[i] && run < 128) run += 1;
+      if (run >= 3) {
+        out.push(257 - run, row[i]);
+        i += run;
+        continue;
+      }
+      let j = i;
+      while (j < row.length && j - i < 128) {
+        let r = 1;
+        while (j + r < row.length && row[j + r] === row[j] && r < 3) r += 1;
+        if (r >= 3) break;
+        j += 1;
+      }
+      if (j === i) j = i + 1;
+      out.push(j - i - 1, ...row.slice(i, j));
+      i = j;
+    }
+    return out;
+  };
+  const rleChannel = (data, offset, stride) => {
+    const rows = [];
+    let totalRows = 0;
+    for (let y = 0; y < H; y += 1) {
+      const row = new Uint8Array(W);
+      for (let x = 0; x < W; x += 1) row[x] = data[offset + y * stride + x * 4];
+      const packed = packRow(row);
+      rows.push(packed);
+      totalRows += packed.length;
+    }
+    const parts = [u16(1)];
+    for (const r of rows) parts.push(u16(r.length));
+    for (const r of rows) parts.push(Buffer.from(r));
+    return Buffer.concat(parts);
+  };
+  const blendKey = {
+    normal: "norm", multiply: "mul ", screen: "scrn", overlay: "over", "soft-light": "sLit", "linear-dodge": "lddg",
+  };
+  const groups = new Map((doc.groups || []).map((g) => [g.id, g]));
+  const items = [];
+  for (const layer of doc.layers || []) {
+    if (layer.visible === false) continue;
+    if (!(layer.strokes || []).length && !layer.image) continue;
+    if (layer.role === "grade") continue;
+    const group = layer.groupId ? groups.get(layer.groupId) : null;
+    if (group && group.visible === false) continue;
+    const surf = await mod.rasterDoc({ ...doc, layers: [{ ...layer, visible: true, blend: "normal", clipTo: null, hue: 0, opacity: 1 }] }, { resolve: (f) => path.resolve(baseDir, f) });
+    const groupOp = group && group.opacity !== undefined ? Number(group.opacity) : 1;
+    const opacity = Math.max(0, Math.min(255, Math.round((layer.opacity === undefined ? 1 : Number(layer.opacity)) * groupOp * 255)));
+    items.push({ layer, surf, opacity, key: blendKey[layer.blend] || "norm" });
+  }
+  const layerBuffers = [];
+  for (const item of items) {
+    const channels = [rleChannel(item.surf.data, 0, W * 4), rleChannel(item.surf.data, 1, W * 4), rleChannel(item.surf.data, 2, W * 4), rleChannel(item.surf.data, 3, W * 4)];
+    const name = Buffer.from(String(item.layer.name || "layer"), "utf8").slice(0, 255);
+    const namePad = Buffer.concat([Buffer.from([name.length]), name, Buffer.alloc((4 - ((name.length + 1) % 4)) % 4)]);
+    const extra = Buffer.concat([u32(0), u32(0), namePad]);
+    const recParts = [i16(0), i16(0), i16(H), i16(W), u16(4)];
+    for (let c = 0; c < 4; c += 1) recParts.push(i16(c === 3 ? -1 : c), u32(channels[c].length));
+    recParts.push(Buffer.from("8BIM", "ascii"), Buffer.from(item.key.padEnd(4, " ").slice(0, 4), "ascii"), Buffer.from([item.opacity, 0, 0, 0]), u32(extra.length), extra);
+    layerBuffers.push({ record: Buffer.concat(recParts), channels });
+  }
+  const layerInfoBody = [u16(layerBuffers.length)];
+  for (const lb of layerBuffers) layerInfoBody.push(lb.record);
+  for (const lb of layerBuffers) for (const c of lb.channels) layerInfoBody.push(c);
+  const layerInfo = Buffer.concat(layerInfoBody);
+  const layerMask = Buffer.concat([u32(layerInfo.length + 8), u32(layerInfo.length), layerInfo, u32(0)]);
+  // 合成图：RGB 三通道 RLE；透明导出也放到白底上（PSD 合成层不支持 alpha）
+  const full = await mod.rasterDoc(doc, { resolve: (f) => path.resolve(baseDir, f) });
+  const comp = Buffer.alloc(W * H * 4, 255);
+  for (let i = 0; i < W * H; i += 1) {
+    const a = full.data[i * 4 + 3] / 255;
+    for (let c = 0; c < 3; c += 1) comp[i * 4 + c] = Math.round(full.data[i * 4 + c] * a + 255 * (1 - a));
+    comp[i * 4 + 3] = 255;
+  }
+  const compParts = [u16(1)];
+  for (let c = 0; c < 3; c += 1) {
+    const rows = [];
+    for (let y = 0; y < H; y += 1) {
+      const row = new Uint8Array(W);
+      for (let x = 0; x < W; x += 1) row[x] = comp[(y * W + x) * 4 + c];
+      rows.push(packRow(row));
+    }
+    for (const r of rows) compParts.push(u16(r.length));
+    for (const r of rows) compParts.push(Buffer.from(r));
+  }
+  const header = Buffer.concat([
+    Buffer.from("8BPS", "ascii"), u16(1), Buffer.alloc(6), u16(4), u32(H), u32(W), u16(8), u16(3),
+    u32(0), u32(0), layerMask, Buffer.concat(compParts),
+  ]);
+  if (transparent) return header;
+  return header;
+}
+
 /** rect 参数统一成分数形式：接受 [x,y,w,h] 或 {x,y,w,h}，缺省即整幅。 */
 function parseRect(input, width, height) {
   let src = null;
@@ -1670,6 +1909,7 @@ function layerDetails(docx) {
       lockAlpha: layer.lockAlpha === true,
       hue: layer.hue || 0,
       grade: layer.grade || null,
+      approx: layer.approx === true,
       locked: layer.locked === true,
       strokes: (layer.strokes || []).length,
       bbox: has ? { x: Math.round(minX), y: Math.round(minY), w: Math.round(maxX - minX), h: Math.round(maxY - minY) } : null,
@@ -1977,7 +2217,7 @@ export function apply(ctx, config = {}) {
    * 同时看 06 固有色覆盖率——没铺到 85% 就提示先别进成稿。
    */
   const checkLayers = async () => {
-    const { rasterDoc } = await import("./pixels.js");
+    const { rasterDoc, loadImage } = await import("./pixels.js");
     const resolve = (file) => path.resolve(dir, file);
     const doc = docs.doc;
     const artDoc = { ...doc, layers: (doc.layers || []).filter((l) => !l.image) };
@@ -2007,11 +2247,40 @@ export function apply(ctx, config = {}) {
     let basePct = 0;
     if (baseLayers.length) {
       const baseSurf = await rasterDoc({ ...artDoc, layers: baseLayers }, { resolve });
-      let basePx = 0;
-      for (let i = 3; i < full.data.length; i += 4) if (full.data[i] > 16) basePx += 1;
-      let covered = 0;
-      for (let i = 3; i < baseSurf.data.length; i += 4) if (baseSurf.data[i] > 16) covered += 1;
-      basePct = basePx ? Number(((covered / basePx) * 100).toFixed(1)) : 0;
+      // 覆盖率的正确分母是参考图主体（非白像素），不是整幅画布/所有笔迹
+      const imgLayer = (doc.layers || []).find((l) => l.image && l.image.file);
+      let subjectPx = 0;
+      let hit = 0;
+      if (imgLayer) {
+        try {
+          const img = await loadImage(path.resolve(dir, imgLayer.image.file));
+          if (img) {
+            for (let y = 0; y < baseSurf.h; y += 1) {
+              const sy = Math.min(img.height - 1, Math.floor((y / baseSurf.h) * img.height));
+              for (let x = 0; x < baseSurf.w; x += 1) {
+                const sx = Math.min(img.width - 1, Math.floor((x / baseSurf.w) * img.width));
+                const i = (sy * img.width + sx) * 4;
+                if (img.data[i + 3] < 32) continue;
+                const lum = 0.299 * img.data[i] + 0.587 * img.data[i + 1] + 0.114 * img.data[i + 2];
+                if (lum > 245) continue;
+                subjectPx += 1;
+                if (baseSurf.data[(y * baseSurf.w + x) * 4 + 3] > 16) hit += 1;
+              }
+            }
+          }
+        } catch {
+          subjectPx = 0;
+        }
+      }
+      if (subjectPx > 0) {
+        basePct = Number(((hit / subjectPx) * 100).toFixed(1));
+      } else {
+        let basePx = 0;
+        for (let i = 3; i < full.data.length; i += 4) if (full.data[i] > 16) basePx += 1;
+        let covered = 0;
+        for (let i = 3; i < baseSurf.data.length; i += 4) if (baseSurf.data[i] > 16) covered += 1;
+        basePct = basePx ? Number(((covered / basePx) * 100).toFixed(1)) : 0;
+      }
     }
     const warnings = [];
     for (const row of rows) if (row.impactPct > 35) warnings.push(`「${row.name}」关掉后画面变化 ${row.impactPct}%：这层承载太多，建议拆`);
@@ -2940,7 +3209,10 @@ export function apply(ctx, config = {}) {
         width: { type: "number", description: "canvas: 新宽度 16~4096。" },
         height: { type: "number", description: "canvas: 新高度 16~4096。" },
         background: { type: "string", description: "canvas: 背景色 #rrggbb。" },
-        transparent: { type: "boolean", description: "export: 导出透明底那份（需要界面回传过透明帧）。" },
+        transparent: { type: "boolean", description: "export: 导出透明底那份（PNG/PNG 序列；PSD 合成层放白底）。" },
+        format: { type: "string", description: "export: png（默认）/ svg（分层矢量）/ pngs（逐层 PNG 序列）/ psd（分层 PSD）/ all。也可用 formats 传数组。" },
+        formats: { type: "array", items: { type: "string" }, description: "export: 一次导出多种，如 [\"png\",\"svg\",\"psd\"]。" },
+        outDir: { type: "string", description: "export: pngs 的输出目录；path 在单格式时也可直接当目录。" },
         save: {
           type: "boolean",
           description: "new: 先把当前这幅保存成 PNG（落到保存路径），再重置画布。",
@@ -3023,8 +3295,8 @@ export function apply(ctx, config = {}) {
         lineart: { type: "boolean", description: "旧参数，paint 的「收边」已经是独立一层，不再额外叠线稿；保留兼容。" },
         colors: { type: "number", description: "copy / posterize / palette: 主色档数 2~12（copy 默认 6，posterize 默认 8）。彩稿要火、金、肤这些颜色都出来，给 10~12。" },
         minFill: { type: "number", description: "copy: 小于多少像素的闭合区域不填色，默认 320。" },
-        target: { type: "number", description: "fix: 目标覆盖率百分比，默认 90。到了就停。" },
-        maxRounds: { type: "number", description: "fix: 最多迭代几轮，默认 3（上限 5）。" },
+        target: { type: "number", description: "fix: 目标覆盖率百分比，默认 90；replicate: 收敛目标（0.95 或 95），会自动加笔数/缩 step 重跑到达标。" },
+        maxRounds: { type: "number", description: "fix / replicate: 最多迭代几轮，默认 3（上限 5）。" },
         refLayer: { type: "string", description: "copy / fix: 用哪一个图片层当参考图，默认第一张可见图片层。" },
         forceHeadless: { type: "boolean", description: "像素任务强制走宿主侧引擎（copy style=paint / posterize 本来就固定走宿主）。回报里的 computedBy 写 host 或 panel，两条路径行为不一致时用这个对比排查。" },
         mode: {
@@ -3344,17 +3616,14 @@ export function apply(ctx, config = {}) {
             const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
             const saveDir = paths.saveDir();
             mkdirSync(saveDir, { recursive: true });
-            const target = args.path
-              ? path.resolve(String(args.path))
-              : path.join(saveDir, `画界-${stamp}${args.transparent ? "-alpha" : ""}.png`);
-            const source = args.transparent ? docs.previewAlpha : docs.preview;
-            if (existsSync(source) && !args.path) {
-              copyFileSync(source, target);
-              return { ok: true, path: target, saveDir, transparent: Boolean(args.transparent), rendered: "panel" };
-            }
-            // 面板没开、没有前端帧：宿主自己光栅化（0.1.40 起），不开界面也能导出/验收
-            try {
-              const mod = await import("./pixels.js");
+            const rawFormats = args.format !== undefined ? args.format : args.formats;
+            const formats = (Array.isArray(rawFormats) ? rawFormats : String(rawFormats || "png").split(","))
+              .map((s) => String(s).trim().toLowerCase())
+              .filter((s) => ["png", "svg", "pngs", "psd", "all"].includes(s));
+            if (formats.includes("all")) formats.splice(0, formats.length, "png", "svg", "pngs", "psd");
+            if (formats.length === 0) formats.push("png");
+            const mod = await import("./pixels.js");
+            const renderHost = async () => {
               const docSurf = await mod.rasterDoc(docs.doc, { resolve: (f) => path.resolve(dir, f) });
               let out = docSurf;
               if (!args.transparent) {
@@ -3373,12 +3642,64 @@ export function apply(ctx, config = {}) {
                 mod.blitImage(bg, { data: docSurf.data, width: docSurf.w, height: docSurf.h }, 0, 0, docSurf.w, docSurf.h);
                 out = bg;
               }
-              mkdirSync(path.dirname(target), { recursive: true });
-              writeFileSync(target, mod.encodePng(out.data, out.w, out.h));
-              return { ok: true, path: target, saveDir, transparent: Boolean(args.transparent), rendered: "host" };
-            } catch (err) {
-              throw new Error(`没有前端渲染帧，宿主侧光栅化也没成：${(err && err.message) || err}`);
+              return out;
+            };
+            const files = [];
+            if (formats.includes("png")) {
+              const target = args.path && formats.length === 1
+                ? path.resolve(String(args.path))
+                : path.join(saveDir, `画界-${stamp}${args.transparent ? "-alpha" : ""}.png`);
+              if (formats.length === 1 && existsSync(docs.preview) && !args.path) {
+                copyFileSync(args.transparent ? docs.previewAlpha : docs.preview, target);
+              } else {
+                const out = await renderHost();
+                mkdirSync(path.dirname(target), { recursive: true });
+                writeFileSync(target, mod.encodePng(out.data, out.w, out.h));
+              }
+              files.push({ format: "png", path: target });
             }
+            if (formats.includes("svg")) {
+              const target = path.join(saveDir, `画界-${stamp}.svg`);
+              writeFileSync(target, docToSvg(docs.doc, { dir, transparent: Boolean(args.transparent) }));
+              files.push({ format: "svg", path: target });
+            }
+            if (formats.includes("pngs")) {
+              const layerDir = args.outDir
+                ? path.resolve(String(args.outDir))
+                : (args.path && formats.length === 1
+                  ? path.resolve(String(args.path))
+                  : path.join(saveDir, `画界-${stamp}-layers`));
+              mkdirSync(layerDir, { recursive: true });
+              const composite = await renderHost();
+              writeFileSync(path.join(layerDir, "00-composite.png"), mod.encodePng(composite.data, composite.w, composite.h));
+              const safeName = (s) => String(s || "layer").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 48);
+              let n = 0;
+              for (const layer of docs.doc.layers || []) {
+                if (layer.visible === false) continue;
+                if (!(layer.strokes || []).length && !layer.image) continue;
+                n += 1;
+                const only = await mod.rasterDoc({ ...docs.doc, layers: [{ ...layer, visible: true }] }, { resolve: (f) => path.resolve(dir, f) });
+                const name = `${String(n).padStart(2, "0")}-${String(layer.role || "layer")}-${safeName(layer.name)}.png`;
+                writeFileSync(path.join(layerDir, name), mod.encodePng(only.data, only.w, only.h));
+              }
+              files.push({ format: "pngs", path: layerDir, count: n });
+            }
+            if (formats.includes("psd")) {
+              const target = path.join(saveDir, `画界-${stamp}.psd`);
+              const psd = await buildPsd(mod, docs.doc, dir, Boolean(args.transparent));
+              writeFileSync(target, psd);
+              files.push({ format: "psd", path: target });
+            }
+            const primary = files.find((f) => f.format === "png") || files[0];
+            return {
+              ok: true,
+              path: primary ? primary.path : null,
+              files,
+              formats,
+              saveDir,
+              transparent: Boolean(args.transparent),
+              rendered: "host",
+            };
           }
           case "undo":
             docs.undo(Math.max(1, Math.round(Number(args.count) || 1)));
@@ -3573,20 +3894,54 @@ export function apply(ctx, config = {}) {
             const detect = detectRefStyle(surface);
             const style = wantStyle === "auto" ? detect.style : wantStyle;
             const copyStyle = style === "lineart" ? "lineart" : (style === "flat" ? "flat" : (style === "anime" ? "anime" : "paint"));
-            const copied = await definition.execute({
+            const runCopy = (more, finer) => definition.execute({
               action: "copy",
               style: copyStyle,
-              maxStrokes: args.maxStrokes,
+              maxStrokes: more,
               paintStages: args.paintStages,
-              paintStep: args.paintStep,
+              paintStep: finer,
               paintColors: args.paintColors,
               paintBlocks: args.paintBlocks,
               colors: args.colors,
               paintPasses: args.paintPasses,
               rect: args.rect,
             });
+            const baseStrokes = Number(args.maxStrokes) || 4000;
+            const baseStep = Number(args.paintStep) || 10;
+            let copied = await runCopy(baseStrokes, baseStep);
             if (!copied || copied.ok === false) {
               return { ok: false, error: (copied && copied.error) || "copy 失败", revision: docs.revision };
+            }
+            // 相对墨迹覆盖率：白底 78% 的线稿，整幅 100% 画满也只有 22%
+            const inkShare = Math.max(0.02, 1 - detect.whiteFrac);
+            const coverageOf = (m) => (m && m.coveragePct !== undefined && m.coveragePct !== null
+              ? Math.min(100, Math.round((Number(m.coveragePct) / inkShare) * 10) / 10)
+              : null);
+            let coveragePct = coverageOf(copied.metrics);
+            const targetRaw = args.target === undefined ? 0 : Number(args.target);
+            const target = Math.max(0, Math.min(1, targetRaw > 1 ? targetRaw / 100 : targetRaw));
+            const maxRounds = Math.max(1, Math.min(5, Math.round(Number(args.maxRounds) || 3)));
+            let rounds = 1;
+            let fixed = null;
+            // --target 0.95：自动加笔数/缩 step，跑到达标或轮数用完
+            while (target > 0 && coveragePct !== null && coveragePct < target * 100 && rounds < maxRounds) {
+              rounds += 1;
+              const more = Math.round(baseStrokes * 1.7 ** (rounds - 1));
+              const finer = Math.max(4, Math.round(baseStep * 0.85 ** (rounds - 1)));
+              const rerun = await runCopy(more, finer);
+              if (!rerun || rerun.ok === false) break;
+              copied = rerun;
+              coveragePct = coverageOf(copied.metrics);
+            }
+            if (target > 0 && style !== "paint" && args.autoFix !== false && coveragePct !== null && coveragePct < target * 100) {
+              try {
+                fixed = await definition.execute({ action: "fix", target: Math.min(99, Math.round(target * 100)), maxRounds: 2 });
+                if (fixed && fixed.metrics && fixed.metrics.coveragePct !== undefined) {
+                  coveragePct = Math.min(100, Math.round((Number(fixed.metrics.coveragePct) / inkShare) * 10) / 10);
+                }
+              } catch {
+                fixed = null;
+              }
             }
             let checked = null;
             if (args.autoCheck !== false) {
@@ -3596,20 +3951,8 @@ export function apply(ctx, config = {}) {
                 checked = null;
               }
             }
-            let fixed = null;
-            if (args.autoFix === true && style !== "paint" && copied.metrics && Number(copied.metrics.coveragePct) < 92) {
-              try {
-                fixed = await definition.execute({ action: "fix", target: 92, maxRounds: 2 });
-              } catch {
-                fixed = null;
-              }
-            }
             const metrics = copied.metrics || null;
-            // 整幅覆盖率会被白底稀释：白底 78% 的线稿，100% 画满也只有 22%。再给一个相对墨迹的口径。
-            const inkShare = Math.max(0.02, 1 - detect.whiteFrac);
-            const inkCoveragePct = metrics && metrics.coveragePct !== undefined && metrics.coveragePct !== null
-              ? Math.min(100, Math.round((Number(metrics.coveragePct) / inkShare) * 10) / 10)
-              : null;
+            const inkCoveragePct = coveragePct;
             const nextSteps = [];
             if (metrics && Number(metrics.coveragePct) < 80) {
               nextSteps.push(style === "paint"
@@ -3617,6 +3960,8 @@ export function apply(ctx, config = {}) {
                 : "覆盖率偏低：action=fix target=92 maxRounds=3 补漏");
             }
             if (checked && Array.isArray(checked.warnings)) nextSteps.push(...checked.warnings);
+            const approxNames = (copied.paintLayers || []).filter((l) => l.approx).map((l) => l.name);
+            if (approxNames.length) nextSteps.push(`近似层：${approxNames.join(' / ')}（程序纹理/色相镭射/氛围，不是真花纹；要纯净可用 paintStages 关掉）`);
             if (style === "paint") {
               nextSteps.push('逐层验：action=view layer="一级暗部" rect=[x,y,w,h] zoom=2；只补某几步给 paintStages');
             }
@@ -3632,11 +3977,14 @@ export function apply(ctx, config = {}) {
               strokes: docs.summary().strokes,
               metrics,
               inkCoveragePct,
+              convergence: target > 0
+                ? { target, rounds, inkCoveragePct, reached: inkCoveragePct !== null && inkCoveragePct >= target * 100 }
+                : null,
               check: checked ? { baseCoveragePct: checked.baseCoveragePct, warnings: checked.warnings || [] } : null,
               fixed,
               ms: Date.now() - started,
               next: nextSteps,
-              hint: `一条命令完成复刻（${style}${wantStyle === "auto" ? "，自动判型" : ""}）：${(copied.created || []).length} 个图层、${docs.summary().strokes} 笔${metrics ? `，覆盖率 ${metrics.coveragePct}%` : ""}。参考图留在最底层的图片层里，可 locked=true 钉住；不满意就调 paintStep / maxStrokes 重跑。`,
+              hint: `一条命令完成复刻（${style}${wantStyle === "auto" ? "，自动判型" : ""}）：${(copied.created || []).length} 个图层、${docs.summary().strokes} 笔${metrics ? `，覆盖率 ${metrics.coveragePct}%` : ""}${target > 0 ? `，相对墨迹 ${inkCoveragePct}%（目标 ${Math.round(target * 100)}%，${rounds} 轮）` : ""}。参考图留在最底层的图片层里，可 locked=true 钉住；不满意就调 paintStep / maxStrokes 或给 target 重跑。`,
             };
           }
           case "copy": {
@@ -3689,6 +4037,7 @@ export function apply(ctx, config = {}) {
               const role = PAINT_STAGE_ROLE[stage.key] || "base";
               const want = nameOverride || PAINT_STAGE_NAME[stage.key] || stage.name || "图层";
               const legacy = [stage.name, "铺底", "塑形", "过渡", "收边", "点睛"].filter(Boolean);
+              if (stage.key === "block1") legacy.push("一级暗部");
               const found = docs.doc.layers.find((l) => !l.image && l.role === role && (l.name === want || legacy.includes(l.name)));
               if (found) {
                 if ((found.strokes || []).length > 0) {
@@ -3696,10 +4045,10 @@ export function apply(ctx, config = {}) {
                   docs.clear(found.id);
                 }
                 // 草稿/线色这类层可能是锁的，重跑前临时解锁
-                docs.updateLayer(found.id, { role, name: want, blend: blendOfRole(role), locked: false, clipTo: stage.clipTo || null, opacity: stage.opacity === undefined ? 1 : stage.opacity, lockAlpha: false });
+                docs.updateLayer(found.id, { role, name: want, blend: blendOfRole(role), locked: false, clipTo: stage.clipTo || null, opacity: stage.opacity === undefined ? 1 : stage.opacity, lockAlpha: false, approx: stage.approx === true });
                 return found;
               }
-              return docs.addLayer(want, { role, blend: blendOfRole(role), clipTo: stage.clipTo || null, opacity: stage.opacity });
+              return docs.addLayer(want, { role, blend: blendOfRole(role), clipTo: stage.clipTo || null, opacity: stage.opacity, approx: stage.approx === true });
             };
             // 13 步管线：role 决定 z 高度与 blend
             if (isPaint && Array.isArray(job.paintStages)) {
@@ -3729,7 +4078,7 @@ export function apply(ctx, config = {}) {
                         layer.id,
                       );
                     }
-                    created.push({ name: layer.name, role, part: part.key, kind: "fill", items: part.fills.length, outlines: hasLine ? 0 : (part.outlines ? part.outlines.length : 0), stage: stage.key });
+                    created.push({ name: layer.name, role, part: part.key, approx: stage.approx === true, kind: "fill", items: part.fills.length, outlines: hasLine ? 0 : (part.outlines ? part.outlines.length : 0), stage: stage.key });
                   }
                 } else {
                   if (!Array.isArray(stage.strokes) || stage.strokes.length === 0) continue;
@@ -3750,7 +4099,7 @@ export function apply(ctx, config = {}) {
                   );
                   if (stage.lockAlpha === true) docs.updateLayer(layer.id, { lockAlpha: true });
                   if (stage.locked === true) docs.updateLayer(layer.id, { locked: true });
-                  created.push({ name: layer.name, role, blend: blendOfRole(role), clipTo: stage.clipTo || null, kind: "paint", items: stage.strokes.length, stage: stage.key });
+                  created.push({ name: layer.name, role, blend: blendOfRole(role), clipTo: stage.clipTo || null, approx: stage.approx === true, kind: "paint", items: stage.strokes.length, stage: stage.key });
                 }
               }
             } else if (isPaint && Array.isArray(job.paint) && job.paint.length > 0) {
@@ -3775,7 +4124,7 @@ export function apply(ctx, config = {}) {
                 job.fills.map((f) => ({ mode: "fill", color: f.color, size: 1, opacity: 1, points: f.points, holes: f.holes })),
                 layer.id,
               );
-              created.push({ name: layer.name, kind: "fill", items: job.fills.length });
+              created.push({ name: layer.name, role: "base", kind: "fill", items: job.fills.length });
             }
             // 非 paint：厚涂图没有清晰墨线，默认不描线；要就显式 lineart=true
             if (!isPaint && style !== "flat" && Array.isArray(job.paths) && job.paths.length > 0) {
@@ -3802,19 +4151,19 @@ export function apply(ctx, config = {}) {
                 if (thin.length === 0 || thick.length === 0) {
                   const layer = pickLayer(args.layer || "线稿");
                   await appendInChunks(pairs.map(strokeOf), layer.id);
-                  created.push({ name: layer.name, kind: "line", items: pairs.length });
+                  created.push({ name: layer.name, role: "line", kind: "line", items: pairs.length });
                 } else {
                   const lineLayer = pickLayer(args.layer || "线稿");
                   await appendInChunks(thin.map(strokeOf), lineLayer.id);
-                  created.push({ name: lineLayer.name, kind: "line", items: thin.length });
+                  created.push({ name: lineLayer.name, role: "line", kind: "line", items: thin.length });
                   const heavyLayer = pickLayer("粗线");
                   await appendInChunks(thick.map(strokeOf), heavyLayer.id);
-                  created.push({ name: heavyLayer.name, kind: "line", items: thick.length });
+                  created.push({ name: heavyLayer.name, role: "line", kind: "line", items: thick.length });
                 }
               } else {
                 const layer = pickLayer(args.layer || "线稿");
                 await appendInChunks(pairs.map(strokeOf), layer.id);
-                created.push({ name: layer.name, kind: "line", items: pairs.length });
+                created.push({ name: layer.name, role: "line", kind: "line", items: pairs.length });
               }
             }
             // 自动验收，让模型不用再问一次
@@ -3836,7 +4185,7 @@ export function apply(ctx, config = {}) {
               lines: job.lines,
               fills: Array.isArray(job.fills) ? job.fills.length : 0,
               paint: isPaint ? (job.paint || 0) : 0,
-              paintLayers: isPaint ? created.map((c) => ({ name: c.name, role: c.role || null, kind: c.kind, items: c.items, blend: c.blend || null, clipTo: c.clipTo || null })) : null,
+              paintLayers: isPaint ? created.map((c) => ({ name: c.name, role: c.role || null, kind: c.kind, items: c.items, blend: c.blend || null, clipTo: c.clipTo || null, approx: c.approx === true })) : null,
               paintStats: job.paintStats || null,
               points: job.points,
               computedBy: job.computedBy || null,
@@ -3879,7 +4228,7 @@ export function apply(ctx, config = {}) {
                 job.fills.map((f) => ({ mode: "fill", color: f.color, size: 1, opacity: 1, points: f.points, holes: f.holes || [] })),
                 layer.id,
               );
-              created.push({ name: layer.name, kind: "fill", items: job.fills.length });
+              created.push({ name: layer.name, role: "base", kind: "fill", items: job.fills.length });
             }
             if (Array.isArray(job.paths) && job.paths.length > 0) {
               const layer = pickLayer(args.layer || "线稿");
@@ -3890,7 +4239,7 @@ export function apply(ctx, config = {}) {
                 job.paths.filter((p) => p && p.length >= 2).map((points) => ({ color, size: base, brush, opacity: 1, points })),
                 layer.id,
               );
-              created.push({ name: layer.name, kind: "line", items: job.paths.length });
+              created.push({ name: layer.name, role: "line", kind: "line", items: job.paths.length });
             }
             const cmp = await runPixelJob("compare", { rect }, PIXEL_TIMEOUT_MS * 2, true);
             return {
@@ -3908,13 +4257,13 @@ export function apply(ctx, config = {}) {
             };
           }
           case "fix": {
-            // paint 五步画布的「缺口」是彩稿覆盖/色差，不是墨迹漏描；
+            // paint 全栈画布的「缺口」是彩稿覆盖/色差，不是墨迹漏描；
             // 用 trace 往 5 层里补黑线只会画脏，直接让调用方去重跑对应层。
-            if (args.layer === undefined && docs.doc.layers.some((l) => ["固有色平铺", "一级暗部", "二级暗部", "精线稿", "高光"].includes(l.name))) {
+            if (args.layer === undefined && docs.doc.layers.some((l) => /^(固有色|一级暗部|二级暗部|精线稿|高光|线稿上色|闭塞线|铺光大关系|材质纹理|镭射反光|氛围光效|调色调整)/.test(l.name))) {
               return {
                 ok: false,
                 revision: docs.revision,
-                error: "这是 paint 五步画布：fix 的墨迹补漏不适合彩稿。用 copy style=paint paintStages=... rect=... 局部重跑，或 action=compare 看覆盖率/色差。",
+                error: "这是 paint 全栈画布：fix 的墨迹补漏不适合彩稿。用 copy style=paint paintStages=... rect=... 局部重跑，或 action=check 看层/覆盖率。",
               };
             }
             const rect = parseRect(args.rect, docs.doc.width, docs.doc.height);
@@ -4187,7 +4536,9 @@ export function apply(ctx, config = {}) {
         else if (key === "rect") {
           const parts = String(val || "").split(/[,\sx×]+/).map(Number).filter((n) => Number.isFinite(n));
           if (parts.length >= 4) opts.rect = parts.slice(0, 4);
-        } else if (key === "path" || key === "ref") opts.path = val || "";
+        } else if (key === "target") opts.target = Number(val) || 0;
+        else if (key === "rounds" || key === "maxrounds") opts.maxRounds = Number(val) || undefined;
+        else if (key === "path" || key === "ref") opts.path = val || "";
         continue;
       }
       loose.push(t);
@@ -4197,7 +4548,7 @@ export function apply(ctx, config = {}) {
   };
 
   const REPLICATE_USAGE = [
-    "用法：/replicate <参考图绝对路径> [--style paint|flat|lineart|anime] [--strokes 6000] [--step 8] [--rect x,y,w,h] [--autofix] [--no-check]",
+    "用法：/replicate <参考图绝对路径> [--style paint|flat|lineart|anime] [--strokes 6000] [--step 8] [--target 0.95] [--rounds 3] [--rect x,y,w,h] [--autofix] [--no-check]",
     "例：/replicate \"D:\\DATA\\DOUBAOdata\\约稿任务沟通 (2).png\"",
     "路径带空格要加引号；不带引号会拼成一条路径。",
   ].join("\n");
@@ -4222,6 +4573,7 @@ export function apply(ctx, config = {}) {
       if (m.coveragePct !== undefined) {
         lines.push(`覆盖率 ${m.coveragePct}%${r.inkCoveragePct == null ? "" : `（相对墨迹 ${r.inkCoveragePct}%）`}${m.meanDeltaE === undefined ? "" : ` · 色差 ΔE≈${m.meanDeltaE}`}`);
       }
+      if (r.convergence) lines.push(`收敛 ${r.convergence.inkCoveragePct}% / 目标 ${Math.round(r.convergence.target * 100)}% · ${r.convergence.reached ? "已达标" : "未达标"} · ${r.convergence.rounds} 轮`);
       if (r.check && Array.isArray(r.check.warnings) && r.check.warnings.length) {
         lines.push(`自检 ${r.check.warnings.slice(0, 2).join(" / ")}`);
       }

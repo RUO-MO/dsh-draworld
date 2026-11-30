@@ -50,6 +50,14 @@ if (roles.join(',') !== ['line', 'base', 'shadow1', 'shadow2', 'highlight'].join
 if (blends.join(',') !== ['multiply', 'normal', 'multiply', 'multiply', 'screen'].join(',')) throw new Error(`默认混合模式不对：${blends}`);
 if (docResult.groups.length !== 5) throw new Error('没有建 5 个默认组');
 if (docResult.version !== 3) throw new Error('version 不是 3');
+// 按层分文件：主 doc.json 不扛笔迹，layers/*.json 每层一份
+const disk = JSON.parse(fs.readFileSync(path.join(dir, 'doc.json'), 'utf8'));
+if (!disk.layers.every((l) => Array.isArray(l.strokes) && l.strokes.length === 0 && l.file)) throw new Error('主文档还在扛笔迹');
+const layerFiles = fs.readdirSync(path.join(dir, 'layers')).filter((f) => f.endsWith('.json'));
+if (layerFiles.length !== 5) throw new Error(`层文件数不对：${layerFiles.length}`);
+const totalDiskStrokes = layerFiles.reduce((n, f) => n + JSON.parse(fs.readFileSync(path.join(dir, 'layers', f), 'utf8')).strokes.length, 0);
+if (totalDiskStrokes !== 5) throw new Error(`层文件笔迹总数不对：${totalDiskStrokes}`);
+console.log('split layers:', layerFiles.length, 'files,', totalDiskStrokes, 'strokes');
 console.log('migration ok');
 dispose();
 process.exit(0);

@@ -72,4 +72,17 @@ const graded = await rasterDoc(docOf([
 if (!(px(graded, 60, 60)[0] > px(plainGray, 60, 60)[0])) throw new Error(`调色层没生效：${px(graded, 60, 60)}`);
 console.log('ok grade 提亮', px(graded, 60, 60));
 
+// 7) 组不透明度对整组合成结果乘一次，不是逐层乘
+const groupOne = await rasterDoc(docOf([
+  fullFill('b1', 'base', '#ff0000'),
+], [{ id: 'g_color', kind: 'color', visible: true, opacity: 0.5 }]), { resolve: () => '' });
+const groupTwo = await rasterDoc(docOf([
+  fullFill('b1', 'base', '#ff0000'),
+  { ...fullFill('b2', 'base', '#ff0000'), id: 'b2' },
+], [{ id: 'g_color', kind: 'color', visible: true, opacity: 0.5 }]), { resolve: () => '' });
+const a1 = px(groupOne, 60, 60)[3];
+const a2 = px(groupTwo, 60, 60)[3];
+if (Math.abs(a1 - 128) > 12 || Math.abs(a2 - 128) > 12) throw new Error(`组不透明度不对：单层 ${a1}，双层 ${a2}（应都≈128）`);
+console.log('ok 组 opacity 只乘一次', a1, a2);
+
 console.log('all layer tests passed');

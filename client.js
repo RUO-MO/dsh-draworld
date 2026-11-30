@@ -1068,41 +1068,40 @@ window.__ModuleLoader__.load({
         maskCache.set(id, c);
         return c;
       };
-      for (const layer of allLayers) {
-        if (layer.visible === false) continue;
-        const group = layer.groupId ? groups.get(layer.groupId) : null;
-        if (group && group.visible === false) continue;
-        const groupOpacity = group && group.opacity !== undefined ? Math.max(0, Math.min(1, Number(group.opacity))) : 1;
-        const opacity = (layer.opacity === undefined ? 1 : Number(layer.opacity)) * groupOpacity;
-        if (!opacity) continue;
+      const drawLayer = (target, layer, opacity) => {
+        const tctx = target.getContext('2d');
+        if (!opacity) return;
         if (layer.role === 'grade' && layer.grade) {
           const tmp = scratchOf(w, hgt, 'grade');
           clearCanvas(tmp);
-          tmp.getContext('2d').drawImage(canvas, 0, 0);
-          g.save();
-          g.clearRect(0, 0, w, hgt);
-          if ('filter' in g) {
+          tmp.getContext('2d').drawImage(target, 0, 0);
+          tctx.save();
+          tctx.clearRect(0, 0, w, hgt);
+          if ('filter' in tctx) {
             const gr = layer.grade;
-            g.filter = `brightness(${Math.max(0, 1 + (Number(gr.brightness) || 0))}) contrast(${Number(gr.contrast === undefined ? 1 : gr.contrast)}) saturate(${Number(gr.saturation === undefined ? 1 : gr.saturation)}) hue-rotate(${Number(gr.hue) || 0}deg)`;
+            tctx.filter = `brightness(${Math.max(0, 1 + (Number(gr.brightness) || 0))}) contrast(${Number(gr.contrast === undefined ? 1 : gr.contrast)}) saturate(${Number(gr.saturation === undefined ? 1 : gr.saturation)}) hue-rotate(${Number(gr.hue) || 0}deg)`;
           }
-          g.drawImage(tmp, 0, 0);
-          g.filter = 'none';
-          g.restore();
-          continue;
+          tctx.drawImage(tmp, 0, 0);
+          tctx.filter = 'none';
+          tctx.restore();
+          return;
         }
         const blend = BLEND_CANVAS[layer.blend] ? layer.blend : 'normal';
         const strokes = layer.strokes || [];
         const hasEraser = strokes.some((s) => s.mode === 'eraser');
         const special = opacity < 1 || blend !== 'normal' || layer.clipTo || layer.hue || hasEraser || (layer.role === 'base' && lineLayer);
         if (!special) {
-          drawContent(g, layer);
-          continue;
+          tctx.save();
+          tctx.globalAlpha = opacity;
+          drawContent(tctx, layer);
+          tctx.globalAlpha = 1;
+          tctx.restore();
+          return;
         }
-        let buf = scratchOf(w, hgt, `buf:${layer.id}`);
+        const buf = scratchOf(w, hgt, `buf:${layer.id}`);
         clearCanvas(buf);
         drawContent(buf.getContext('2d'), layer);
         if (layer.role === 'base' && lineLayer && layer.id !== lineLayer.id) {
-          // 铺底给线稿让位：线在下面，不能被色块整片盖住
           const mask = maskOf(lineLayer.id);
           if (mask) {
             const bctx = buf.getContext('2d');
@@ -1131,15 +1130,45 @@ window.__ModuleLoader__.load({
           if (mask) cctx.drawImage(mask, 0, 0);
           src = clipCan;
         }
-        g.save();
-        g.globalAlpha = opacity;
-        g.globalCompositeOperation = BLEND_CANVAS[blend] || 'source-over';
-        g.drawImage(src, 0, 0);
-        g.restore();
+        tctx.save();
+        tctx.globalAlpha = opacity;
+        tctx.globalCompositeOperation = BLEND_CANVAS[blend] || 'source-over';
+        tctx.drawImage(src, 0, 0);
+        tctx.restore();
+      };
+      let i = 0;
+      while (i < allLayers.length) {
+        const layer = allLayers[i];
+        const group = layer.groupId ? groups.get(layer.groupId) : null;
+        if (group && group.visible === false) {
+          const gid = group.id;
+          i += 1;
+          while (i < allLayers.length && allLayers[i].groupId === gid) i += 1;
+          continue;
+        }
+        const groupOpacity = group && group.opacity !== undefined ? Math.max(0, Math.min(1, Number(group.opacity))) : 1;
+        if (group && groupOpacity < 1) {
+          const gid = group.id;
+          const groupCan = scratchOf(w, hgt, `group:${gid}`);
+          clearCanvas(groupCan);
+          let j = i;
+          while (j < allLayers.length && allLayers[j].groupId === gid) {
+            const item = allLayers[j];
+            if (item.visible !== false) drawLayer(groupCan, item, item.opacity === undefined ? 1 : Number(item.opacity));
+            j += 1;
+          }
+          g.save();
+          g.globalAlpha = groupOpacity;
+          g.globalCompositeOperation = 'source-over';
+          g.drawImage(groupCan, 0, 0);
+          g.restore();
+          i = j;
+          continue;
+        }
+        if (layer.visible !== false) drawLayer(canvas, layer, layer.opacity === undefined ? 1 : Number(layer.opacity));
+        i += 1;
       }
-    }
-
-    /**
+    }    /**
      * 只有「最上面那层追加了普通笔迹」时，直接在现有画布上补画，不整幅重绘。
      * 模型一批批落笔时，面板因此是「一笔笔长出来」，而不是每 700ms 跳一张新图。
      * 返回 false 表示这次变动不适合增量，交给 renderDoc 全量画。

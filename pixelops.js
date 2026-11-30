@@ -404,6 +404,46 @@ function clampTurn(a, b, maxTurn) {
   return a + Math.max(-maxTurn, Math.min(maxTurn, d));
 }
 
+/** 让新笔从上一笔的收笔附近起笔：独立采样之外补一点「压着前一笔起笔」的连贯。 */
+function linkStrokes(strokes, maxGap = 48) {
+  if (strokes.length < 2) return 0;
+  const cell = Math.max(24, Math.round(maxGap));
+  const grid = new Map();
+  let linked = 0;
+  for (const stroke of strokes) {
+    const pts = stroke.points;
+    if (!pts || pts.length < 2) continue;
+    const [sx, sy] = pts[0];
+    let best = null;
+    let bestD = maxGap;
+    const gx = Math.floor(sx / cell);
+    const gy = Math.floor(sy / cell);
+    for (let dy = -1; dy <= 1; dy += 1) {
+      for (let dx = -1; dx <= 1; dx += 1) {
+        const arr = grid.get(`${gx + dx},${gy + dy}`);
+        if (!arr) continue;
+        for (const end of arr) {
+          const d = Math.hypot(end[0] - sx, end[1] - sy);
+          if (d < bestD) {
+            bestD = d;
+            best = end;
+          }
+        }
+      }
+    }
+    if (best) {
+      pts[0] = [best[0], best[1], best[2] === undefined ? pts[0][2] : best[2]];
+      linked += 1;
+    }
+    const last = pts[pts.length - 1];
+    const key = `${Math.floor(last[0] / cell)},${Math.floor(last[1] / cell)}`;
+    const arr = grid.get(key) || [];
+    arr.push(last);
+    grid.set(key, arr);
+  }
+  return linked;
+}
+
 /**
  * 单向一刷：从起笔点沿方向场走到收笔点，带逐点压感（起 0.95 → 收 0.35），
  * 不再「中心向两端对称」，所以笔触有起收、有方向。
@@ -461,24 +501,135 @@ function buildToneMap(cut, paletteHex) {
   return tone;
 }
 
-/** 铺底按「颜色 + 位置」拆部件；拆错不致命，上层 clip 到整组兜底。 */
-function splitFillParts(fills, w, h) {
-  const parts = { skin: [], hair: [], top: [], bottom: [], prop: [] };
+/** 肤色连通域：脸取上半身最大的暖色块，手取其余中块；给 06 部件分割用。 */
+function skinComponents(cut) {
+  const { w, h, data } = cut;
+  const skin = new Uint8Array(w * h);
+  for (let p = 0, i = 0; p < w * h; p += 1, i += 4) {
+    if (data[i + 3] < 16) continue;
+    const r = data[i], g = data[i + 1], b = data[i + 2];
+    const lum = rgbLum(r, g, b);
+    if (lum < 45 || r < 55) continue;
+    const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+    if (cr >= 132 && cr <= 182 && cb >= 72 && cb <= 136 && chroma > 10 && r > g && r > b) skin[p] = 1;
+  }
+  const seen = new Uint8Array(w * h);
+  const comps = [];
+  const stack = new Int32Array(w * h);
+  for (let p = 0; p < w * h; p += 1) {
+    if (!skin[p] || seen[p]) continue;
+    let top = 1;
+    stack[0] = p;
+    seen[p] = 1;
+    const pixels = [p];
+    let x0 = w, y0 = h, x1 = -1, y1 = -1, sx = 0, sy = 0;
+    while (top > 0) {
+      top -= 1;
+      const q = stack[top];
+      const x = q % w;
+      const y = (q - x) / w;
+      sx += x; sy += y;
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+      y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+      const cand = [x > 0 ? q - 1 : -1, x < w - 1 ? q + 1 : -1, y > 0 ? q - w : -1, y < h - 1 ? q + w : -1];
+      for (const nq of cand) {
+        if (nq < 0 || seen[nq] || !skin[nq]) continue;
+        seen[nq] = 1;
+        stack[top] = nq;
+        top += 1;
+        pixels.push(nq);
+      }
+    }
+    if (pixels.length >= 120) {
+      comps.push({
+        pixels,
+        area: pixels.length,
+        cx: sx / pixels.length,
+        cy: sy / pixels.length,
+        bbox: { x0, y0, x1, y1 },
+      });
+    }
+  }
+  comps.sort((a, b) => b.area - a.area);
+  const faceMask = new Uint8Array(w * h);
+  const handMask = new Uint8Array(w * h);
+  const face = comps.find((c) => c.area >= 300 && c.cy < h * 0.52 && c.cx > w * 0.2 && c.cx < w * 0.8) || comps[0] || null;
+  if (face) for (const p of face.pixels) faceMask[p] = 1;
+  const hands = comps
+    .filter((c) => c !== face && c.area >= 80 && c.area < w * h * 0.12)
+    .sort((a, b) => b.area - a.area)
+    .slice(0, 2);
+  for (const hand of hands) for (const p of hand.pixels) handMask[p] = 1;
+  return { faceMask, handMask, face, hands };
+}
+
+/**
+ * 06 部件分割：皮肤用连通域定脸/手，其余用「暗色+相对头部位置+上下半身+边缘」分头发/上装/下装/道具。
+ * 仍是经典 CV 的近似，不保证语义完全正确；10/11/12 都 clip 到 role:base 兜底。
+ */
+function splitFillParts(fills, cut) {
+  const { w, h } = cut;
+  const { faceMask, handMask, face, hands } = skinComponents(cut);
+  const total = w * h;
+  const parts = { face: [], hair: [], top: [], bottom: [], hand: [], prop: [] };
+  const maskShare = (mask, pts) => {
+    if (!mask) return 0;
+    let on = 0;
+    let n = 0;
+    for (const p of pts) {
+      const x = Math.max(0, Math.min(w - 1, Math.round(p[0])));
+      const y = Math.max(0, Math.min(h - 1, Math.round(p[1])));
+      if (!pointInPolygon(x, y, pts)) continue;
+      n += 1;
+      if (mask[y * w + x]) on += 1;
+    }
+    return n ? on / n : 0;
+  };
   for (const fill of fills) {
     const [r, g, b] = hexToRgb(fill.color);
     const [cx, cy] = polygonCentroid(fill.points);
-    const y = cy / h;
     const x = cx / w;
+    const y = cy / h;
     const lum = rgbLum(r, g, b);
+    // 5 个内部采样点：质心 + bbox 内四个 1/4 点（超出多边形的跳过）
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const p of fill.points) {
+      x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]);
+      y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]);
+    }
+    const samples = [
+      [cx, cy],
+      [x0 + (x1 - x0) * 0.3, y0 + (y1 - y0) * 0.3],
+      [x1 - (x1 - x0) * 0.3, y0 + (y1 - y0) * 0.3],
+      [x0 + (x1 - x0) * 0.3, y1 - (y1 - y0) * 0.3],
+      [x1 - (x1 - x0) * 0.3, y1 - (y1 - y0) * 0.3],
+    ].filter((p) => pointInPolygon(p[0], p[1], fill.points));
+    const faceShare = maskShare(faceMask, samples);
+    const handShare = maskShare(handMask, samples);
     let key;
-    if (r - b > 18 && lum > 70 && y < 0.78 && x > 0.12 && x < 0.88) key = "skin";
-    else if (lum < 70 && y < 0.45) key = "hair";
+    if (faceShare >= 0.4) key = "face";
+    else if (handShare >= 0.4) key = "hand";
+    else if (lum < 82 && y < 0.42) key = "hair";
     else if (y > 0.62) key = "bottom";
-    else if (x < 0.12 || x > 0.88) key = "prop";
+    else if (x < 0.08 || x > 0.92 || (fill.area < total * 0.002 && y < 0.3)) key = "prop";
     else key = "top";
     parts[key].push(fill);
   }
-  const labels = { skin: "皮肤", hair: "头发", top: "上装", bottom: "下装", prop: "道具" };
+  // 皮肤连通域找到了、但色块没落进去：按位置把暖色块补回脸/手
+  if (face && parts.face.length === 0) {
+    for (const fill of [...parts.top, ...parts.prop]) {
+      const [r, , b] = hexToRgb(fill.color);
+      const [cx, cy] = polygonCentroid(fill.points);
+      if (r - b > 18 && cy / h < 0.55) {
+        parts.face.push(fill);
+        parts.top = parts.top.filter((f) => f !== fill);
+        parts.prop = parts.prop.filter((f) => f !== fill);
+      }
+    }
+  }
+  const labels = { face: "脸", hair: "头发", top: "上装", bottom: "下装", hand: "手", prop: "道具" };
   return Object.keys(parts)
     .filter((k) => parts[k].length > 0)
     .map((k) => ({ key: k, name: labels[k], fills: parts[k] }));
@@ -529,7 +680,44 @@ function shrinkPolygon(points, inset) {
   });
 }
 
-/** 从画布四边 flood-fill 出的「白背景」连通域；被火焰/人物切成几块的背景也都能整块剔掉。 */
+/** 主体 mask → 带洞的填色多边形（铺底 underlay，保证 06 覆盖到剪影）。 */
+function maskToFills(mask, w, h, color) {
+  const loops = stitchSegments(marchingSquares(mask, w, h)).map((raw) => {
+    const pts = raw.map((p) => [p[0] / 2, p[1] / 2]);
+    if (pts.length > 3 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 1.5) pts.pop();
+    const simplified = rdp(pts, 1.5);
+    return { pts: simplified, area: polygonArea(simplified) };
+  }).filter((v) => v.pts.length >= 3 && v.area > 40).sort((a, b) => b.area - a.area);
+  const parents = loops.map(() => -1);
+  for (let i = 0; i < loops.length; i += 1) {
+    const p0 = loops[i].pts[0];
+    let best = -1;
+    for (let j = 0; j < i; j += 1) {
+      if (loops[j].area <= loops[i].area) continue;
+      if (!pointInPolygon(p0[0], p0[1], loops[j].pts)) continue;
+      if (best === -1 || loops[j].area < loops[best].area) best = j;
+    }
+    parents[i] = best;
+  }
+  const depth = loops.map((_, i) => {
+    let d = 0;
+    let p = parents[i];
+    while (p !== -1 && d < 8) { d += 1; p = parents[p]; }
+    return d;
+  });
+  const fills = [];
+  for (let i = 0; i < loops.length; i += 1) {
+    if (depth[i] % 2 !== 0) continue;
+    const holes = loops.filter((_, j) => parents[j] === i && depth[j] % 2 === 1).slice(0, 12);
+    fills.push({
+      color,
+      points: loops[i].pts.map((p) => [p[0], p[1]]),
+      holes: holes.map((hh) => hh.pts.map((p) => [p[0], p[1]])),
+      area: loops[i].area,
+    });
+  }
+  return fills;
+}
 function whiteBackgroundMask(cut) {
   const { w, h, data } = cut;
   const mask = new Uint8Array(w * h);
@@ -658,13 +846,45 @@ function paintBaseFromBitmap(cut, rect, opts) {
     opacity: 1,
     points: f.points.concat([f.points[0]]),
   }));
+  // 06 兜底 underlay：主体剪影按区域取原图平均色，保证覆盖到整个剪影（部件再压上去）
+  let underFills = [];
+  {
+    const subjectMask = new Uint8Array(w * h);
+    for (let p = 0, i = 0; p < w * h; p += 1, i += 4) {
+      if (data[i + 3] >= 16 && !bg[p]) subjectMask[p] = 1;
+    }
+    underFills = maskToFills(subjectMask, w, h, "#808080").map((f) => {
+      let sr = 0, sg = 0, sb = 0, sn = 0;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const p of f.points) {
+        x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]);
+        y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]);
+      }
+      for (let y = Math.max(0, Math.floor(y0)); y <= Math.min(h - 1, Math.ceil(y1)); y += 4) {
+        for (let x = Math.max(0, Math.floor(x0)); x <= Math.min(w - 1, Math.ceil(x1)); x += 4) {
+          if (!pointInPolygon(x, y, f.points)) continue;
+          if (f.holes.some((hole) => pointInPolygon(x, y, hole))) continue;
+          const i = (y * w + x) * 4;
+          if (data[i + 3] < 16) continue;
+          sr += data[i]; sg += data[i + 1]; sb += data[i + 2]; sn += 1;
+        }
+      }
+      return {
+        color: sn ? rgbHex(sr / sn, sg / sn, sb / sn) : "#808080",
+        points: shift(f.points),
+        holes: f.holes.map((hole) => shift(hole)),
+        area: f.area,
+      };
+    });
+  }
   // 06a–06e：按颜色 + 位置把铺底拆部件（拆错不致命，上层 clip 到 role:base 兜底）
-  const parts = splitFillParts(chosen, w, h).map((part) => ({
+  const parts = splitFillParts(chosen, cut).map((part) => ({
     key: part.key,
     name: part.name,
     fills: part.fills.map(makeFill),
     outlines: part.fills.map((f) => outlineOf(makeFill(f))),
   }));
+  if (underFills.length > 0) parts.unshift({ key: "underlay", name: "底", fills: underFills, outlines: [] });
   return {
     fills,
     outlines,
@@ -824,9 +1044,8 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
     });
   }
 
-  // ② 塑形：把整个形体用中大笔铺满，不只是暗部
+  // ② 一级暗部：按 tone map 拆 3 级，每级独立笔压/笔宽
   if (enabled.has("block")) {
-    const cap = caps.block;
     const gap = Math.max(10, Math.round(Math.min(w, h) / 70));
     const cands = [];
     const cx0 = w / 2;
@@ -837,34 +1056,42 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         const py = y + (rnd() - 0.5) * gap * 0.4;
         const s = paintSample(data, w, h, px, py, gap * 0.9, whiteCut);
         if (!s) continue;
-        // 白背景连通域里不落笔（白袍内部不算背景，仍会画）
         if (bgMask[Math.max(0, Math.min(h - 1, Math.round(py))) * w + Math.max(0, Math.min(w - 1, Math.round(px)))]) continue;
         if (s.inkFrac < 0.1) continue;
         if (s.whiteFrac > 0.95) continue;
-        if (toneAt(px, py) > -4) continue; // 一级暗部只画比固有色暗的地方
+        const tone = toneAt(px, py);
+        if (tone > -4) continue;
         const f = sampleField(field, px, py);
         const centerWeight = 1 - 0.35 * Math.hypot((px - cx0) / (w / 2), (py - cy0) / (h / 2));
-        const score = 1 + f.mag * 0.12 + s.inkFrac * 8 + centerWeight;
-        cands.push({ x: px, y: py, s, f, score });
+        cands.push({ x: px, y: py, s, f, tone, score: 1 + f.mag * 0.12 + s.inkFrac * 8 + centerWeight });
       }
     }
-    const picked = pickWeighted(cands, cap, w, h);
-    const strokes = picked.map((c) => {
-      const width = Math.max(6, gap * (1.15 + 0.3 * rnd()));
-      const len = width * (1.8 + 0.8 * rnd());
-      const count = Math.max(5, Math.min(14, Math.round(len / 6)));
-      const pts = trimOnWhite(paintFlowPath(field, w, h, c.x, c.y, len, c.f.angle, count), data, w, h);
-      if (pts.length < 2) return null;
-      return {
-        color: lightenHex(c.s.inkHex, 0.35),
-        size: Number(width.toFixed(2)),
-        opacity: Number((0.35 + 0.18 * rnd()).toFixed(2)),
-        points: toCanvas(pts, rect),
-      };
-    }).filter(Boolean);
-    // 浅色先铺、深色后压：亮度降序
-    strokes.sort((a, b) => hexLum(b.color) - hexLum(a.color));
-    stages.push({ key: "block", name: "一级暗部", kind: "brush", brush: "hard", taper: true, minSize: 0.4, strokes, stats: { items: strokes.length, strokes: strokes.length, candidates: cands.length, gap } });
+    const bands = [
+      { key: "block1", name: "一级暗部-浅", from: -4, to: -13, weight: 0.36, wMul: 1.3, lift: 0.42, opacity: [0.24, 0.12], minSize: 0.35 },
+      { key: "block2", name: "一级暗部-中", from: -13, to: -28, weight: 0.36, wMul: 1.0, lift: 0.3, opacity: [0.32, 0.13], minSize: 0.35 },
+      { key: "block3", name: "一级暗部-深", from: -28, to: -999, weight: 0.28, wMul: 0.72, lift: 0.18, opacity: [0.4, 0.15], minSize: 0.3 },
+    ];
+    for (const band of bands) {
+      const pool = cands.filter((c) => c.tone < band.from && c.tone >= band.to);
+      const cap = Math.max(10, Math.round(caps.block * band.weight));
+      const picked = pickWeighted(pool, cap, w, h);
+      const strokes = picked.map((c) => {
+        const width = Math.max(5, gap * band.wMul * (1.1 + 0.25 * rnd()));
+        const len = width * (1.8 + 0.8 * rnd());
+        const count = Math.max(5, Math.min(14, Math.round(len / 6)));
+        const pts = trimOnWhite(paintFlowPath(field, w, h, c.x, c.y, len, c.f.angle, count), data, w, h);
+        if (pts.length < 2) return null;
+        return {
+          color: lightenHex(c.s.inkHex, band.lift),
+          size: Number(width.toFixed(2)),
+          opacity: Number((band.opacity[0] + band.opacity[1] * rnd()).toFixed(2)),
+          points: toCanvas(pts, rect),
+        };
+      }).filter(Boolean);
+      linkStrokes(strokes, Math.max(40, gap * 2.5));
+      strokes.sort((a, b) => hexLum(b.color) - hexLum(a.color));
+      stages.push({ key: band.key, name: band.name, kind: "brush", brush: "hard", taper: true, minSize: band.minSize, strokes, stats: { items: strokes.length, strokes: strokes.length, candidates: pool.length, from: band.from, to: band.to } });
+    }
   }
 
   // ③ 过渡：明暗交界补中间色，冷暖从原图采
@@ -905,6 +1132,7 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         points: toCanvas(pts, rect),
       };
     }).filter(Boolean);
+    linkStrokes(strokes, Math.max(32, gap * 2));
     strokes.sort((a, b) => hexLum(b.color) - hexLum(a.color));
     stages.push({ key: "blend", name: "二级暗部", kind: "brush", brush: "softround", taper: true, minSize: 0.45, strokes, stats: { items: strokes.length, strokes: strokes.length, candidates: cands.length } });
   }
@@ -1077,6 +1305,7 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         strokes.push({ color: rgbHex(dark[0], dark[1], dark[2]), size: Number((1.2 + rnd() * 1.2).toFixed(2)), opacity: 0.55, points: toCanvas(pts, rect) });
       }
     }
+    linkStrokes(strokes, 28);
     stages.push({ key: "occlusion", name: "闭塞线", kind: "brush", brush: "hard", strokes, stats: { items: strokes.length, strokes: strokes.length } });
   }
 
@@ -1098,7 +1327,8 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         strokes.push({ color: s.inkHex, size: Number(width.toFixed(2)), opacity: Number((0.08 + 0.08 * rnd()).toFixed(2)), points: toCanvas(pts, rect) });
       }
     }
-    stages.push({ key: "lightblock", name: "铺光大关系", kind: "brush", brush: "softround", taper: true, minSize: 0.3, strokes, stats: { items: strokes.length, strokes: strokes.length } });
+    linkStrokes(strokes, 72);
+    stages.push({ key: "lightblock", name: "铺光大关系", approx: true, kind: "brush", brush: "softround", taper: true, minSize: 0.3, strokes, stats: { items: strokes.length, strokes: strokes.length } });
   }
 
   // 10 材质纹理：程序化纸纹/碎笔，渲染时 clip 到 role:base
@@ -1116,10 +1346,10 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         const len = 2 + rnd() * 5;
         const pts = toCanvas(paintFlowPath(field, w, h, x, y, len, f.angle, 2), rect);
         if (pts.length < 2) continue;
-        strokes.push({ color: "#8b8f98", size: Number((0.8 + rnd() * 0.8).toFixed(2)), opacity: Number((0.02 + 0.03 * rnd()).toFixed(2)), points: pts });
+        strokes.push({ color: s.inkHex, size: Number((0.8 + rnd() * 0.8).toFixed(2)), opacity: Number((0.025 + 0.035 * rnd()).toFixed(2)), points: pts });
       }
     }
-    stages.push({ key: "texture", name: "材质纹理", kind: "brush", brush: "pencil", clipTo: "role:base", strokes, stats: { items: strokes.length, strokes: strokes.length } });
+    stages.push({ key: "texture", name: "材质纹理", approx: true, kind: "brush", brush: "pencil", clipTo: "role:base", strokes, stats: { items: strokes.length, strokes: strokes.length } });
   }
 
   // 12 镭射反光：沿 11 的高光位置铺色相渐变
@@ -1129,7 +1359,7 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
       const color = shiftHueHex(line.color, ((x / w) - 0.5) * 200);
       return { color, size: Number((line.size * 1.1).toFixed(2)), opacity: 0.18, points: line.points };
     });
-    stages.push({ key: "iridescent", name: "镭射反光", kind: "brush", brush: "glow", clipTo: "role:highlight", strokes, stats: { items: strokes.length, strokes: strokes.length } });
+    stages.push({ key: "iridescent", name: "镭射反光", approx: true, kind: "brush", brush: "glow", clipTo: "role:highlight", strokes, stats: { items: strokes.length, strokes: strokes.length } });
   }
 
   // 13 氛围光效：画面边缘的大范围色光，overlay 很淡
@@ -1150,7 +1380,8 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         strokes.push({ color: s.inkHex, size: Number(width.toFixed(2)), opacity: Number((0.03 + 0.03 * rnd()).toFixed(2)), points: toCanvas(pts, rect) });
       }
     }
-    stages.push({ key: "atmosphere", name: "氛围光效", kind: "brush", brush: "airbrush", strokes, stats: { items: strokes.length, strokes: strokes.length } });
+    linkStrokes(strokes, 90);
+    stages.push({ key: "atmosphere", name: "氛围光效", approx: true, kind: "brush", brush: "airbrush", strokes, stats: { items: strokes.length, strokes: strokes.length } });
   }
 
   // 14 调色调整：参数化，不产生笔迹；宿主建一个 grade 层
@@ -1386,9 +1617,26 @@ export async function runHeadless(kind, params, doc, resolve) {
         maxPointsPerLine: params.maxPointsPerLine || 120,
       });
     }
-    const fills = wantFill
+    // flat 用色阶连通域直接出块（不依赖描线闭合；线稿交给 lineart/anime）
+    let flatFills = null;
+    if (params.style === "flat") {
+      const pf = posterizeFills(cut.data, cut.w, cut.h, {
+        colors: Math.max(2, Math.min(12, Number(params.colors) || 6)),
+        minArea: Math.max(30, Number(params.minFill) || 200),
+        tolerance: params.tolerance === undefined ? 2 : params.tolerance,
+        maxFills: params.maxFills || 60,
+        lines: false,
+      });
+      flatFills = pf.fills.map((f) => ({
+        color: f.color,
+        points: f.points.map((p) => [Math.round(rect.x + p[0]), Math.round(rect.y + p[1])]),
+        holes: (f.holes || []).map((hole) => hole.map((p) => [Math.round(rect.x + p[0]), Math.round(rect.y + p[1])])),
+        area: f.area,
+      }));
+    }
+    const fills = flatFills || (wantFill
       ? regionFillsFromBitmap(cut, edgeTrace, palette, { minFill: params.minFill, maxFills: params.maxFills || 40, rect })
-      : [];
+      : []);
     return {
       ok: true, rect, paths, widths, lineWidth, closed: t.closed, fills, palette, mode,
       smooth: t.smooth, fit: t.fit, inkRatio, lines: t.lines, points: t.points, dropped: t.dropped, headless: true,
