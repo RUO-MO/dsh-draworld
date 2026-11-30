@@ -1151,6 +1151,25 @@ function hueRotate(surf, degrees) {
   }
 }
 
+/** 调色层：亮度/对比/饱和/色相，作用于它下面的合成结果。 */
+function applyGrade(surf, grade = {}) {
+  const br = Math.max(-1, Math.min(1, Number(grade.brightness) || 0)) * 255;
+  const ct = Math.max(0, Math.min(3, Number(grade.contrast) === undefined ? 1 : Number(grade.contrast)));
+  const sat = Math.max(0, Math.min(3, Number(grade.saturation) === undefined ? 1 : Number(grade.saturation)));
+  const d = surf.data;
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] === 0) continue;
+    for (let c = 0; c < 3; c += 1) {
+      let v = d[i + c];
+      v = 128 + (v - 128) * ct + br;
+      const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      v = lum + (v - lum) * sat;
+      d[i + c] = Math.max(0, Math.min(255, Math.round(v)));
+    }
+  }
+  hueRotate(surf, Number(grade.hue) || 0);
+}
+
 async function drawLayerSurface(surf, layer, opts = {}) {
   const alphaScale = opts.alphaScale === undefined ? 1 : opts.alphaScale;
   if (layer.image) {
@@ -1189,11 +1208,24 @@ export async function rasterDoc(doc, opts = {}) {
   const lineLayer = (doc.layers || []).find((l) => l.role === "line" && l.visible !== false && !l.image);
   const maskOf = async (id) => {
     if (maskCache.has(id)) return maskCache.get(id);
-    const target = layerById.get(id);
     let mask = null;
-    if (target) {
-      mask = makeSurface(w, h);
-      await drawLayerSurface(mask, { ...target, blend: "normal", clipTo: null, hue: 0, opacity: 1 }, { resolve: opts.resolve, withImages, alphaScale: 1 });
+    if (typeof id === "string" && (id.startsWith("role:") || id.startsWith("group:"))) {
+      const isRole = id.startsWith("role:");
+      const key = id.slice(isRole ? 5 : 6);
+      const targets = (doc.layers || []).filter((l) => l.visible !== false
+        && (isRole ? l.role === key : l.groupId === key));
+      if (targets.length > 0) {
+        mask = makeSurface(w, h);
+        for (const target of targets) {
+          await drawLayerSurface(mask, { ...target, clipTo: null, hue: 0, opacity: 1 }, { resolve: opts.resolve, withImages, alphaScale: 1 });
+        }
+      }
+    } else {
+      const target = layerById.get(id);
+      if (target) {
+        mask = makeSurface(w, h);
+        await drawLayerSurface(mask, { ...target, blend: "normal", clipTo: null, hue: 0, opacity: 1 }, { resolve: opts.resolve, withImages, alphaScale: 1 });
+      }
     }
     maskCache.set(id, mask);
     return mask;
@@ -1206,6 +1238,10 @@ export async function rasterDoc(doc, opts = {}) {
     const lo = Math.max(0, Math.min(1, Number(layer.opacity) === undefined ? 1 : Number(layer.opacity)));
     const opacity = lo * groupOpacity;
     if (opacity <= 0) continue;
+    if (layer.role === "grade" && layer.grade) {
+      applyGrade(out, layer.grade);
+      continue;
+    }
     const special = (layer.blend && layer.blend !== "normal") || layer.clipTo || layer.hue || (layer.image && opacity < 1) || (layer.role === "base" && lineLayer);
     if (!special) {
       await drawLayerSurface(out, layer, { resolve: opts.resolve, withImages, alphaScale: opacity });

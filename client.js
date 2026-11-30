@@ -114,6 +114,7 @@ window.__ModuleLoader__.load({
         blendOverlay: '叠加',
         blendSoftLight: '柔光',
         blendLinearDodge: '线性减淡',
+        lockAlphaHint: '锁定透明像素：只在已有内容上画',
         toolBrush: '笔',
         toolEraser: '擦',
         toolLine: '线',
@@ -267,6 +268,7 @@ window.__ModuleLoader__.load({
         blendOverlay: 'Overlay',
         blendSoftLight: 'Soft light',
         blendLinearDodge: 'Linear dodge',
+        lockAlphaHint: 'Lock transparent pixels',
         toolBrush: 'Brush',
         toolEraser: 'Erase',
         toolLine: 'Line',
@@ -1048,11 +1050,21 @@ window.__ModuleLoader__.load({
       };
       const maskOf = (id) => {
         if (maskCache.has(id)) return maskCache.get(id);
-        const target = byId.get(id);
-        if (!target) return null;
         const c = scratchOf(w, hgt, `mask:${id}`);
         clearCanvas(c);
-        drawContent(c.getContext('2d'), target);
+        const ctx2 = c.getContext('2d');
+        if (typeof id === 'string' && (id.startsWith('role:') || id.startsWith('group:'))) {
+          const isRole = id.startsWith('role:');
+          const key = id.slice(isRole ? 5 : 6);
+          for (const item of allLayers) {
+            if (item.visible === false) continue;
+            if (isRole ? item.role !== key : item.groupId !== key) continue;
+            drawContent(ctx2, item);
+          }
+        } else {
+          const target = byId.get(id);
+          if (target) drawContent(ctx2, target);
+        }
         maskCache.set(id, c);
         return c;
       };
@@ -1063,6 +1075,21 @@ window.__ModuleLoader__.load({
         const groupOpacity = group && group.opacity !== undefined ? Math.max(0, Math.min(1, Number(group.opacity))) : 1;
         const opacity = (layer.opacity === undefined ? 1 : Number(layer.opacity)) * groupOpacity;
         if (!opacity) continue;
+        if (layer.role === 'grade' && layer.grade) {
+          const tmp = scratchOf(w, hgt, 'grade');
+          clearCanvas(tmp);
+          tmp.getContext('2d').drawImage(canvas, 0, 0);
+          g.save();
+          g.clearRect(0, 0, w, hgt);
+          if ('filter' in g) {
+            const gr = layer.grade;
+            g.filter = `brightness(${Math.max(0, 1 + (Number(gr.brightness) || 0))}) contrast(${Number(gr.contrast === undefined ? 1 : gr.contrast)}) saturate(${Number(gr.saturation === undefined ? 1 : gr.saturation)}) hue-rotate(${Number(gr.hue) || 0}deg)`;
+          }
+          g.drawImage(tmp, 0, 0);
+          g.filter = 'none';
+          g.restore();
+          continue;
+        }
         const blend = BLEND_CANVAS[layer.blend] ? layer.blend : 'normal';
         const strokes = layer.strokes || [];
         const hasEraser = strokes.some((s) => s.mode === 'eraser');
@@ -2628,6 +2655,8 @@ window.__ModuleLoader__.load({
       const [taper, setTaper] = React.useState(true);
       const [staleHost, setStaleHost] = React.useState(false);
       const [layerDock, setLayerDock] = React.useState(true);
+      const [collapsedGroups, setCollapsedGroups] = React.useState({});
+      const [checkReport, setCheckReport] = React.useState(null);
       // 图层不透明度拖动时先用本地值显示，等宿主回包（700ms 轮询）再对齐，不然滑块会跳
       const [optOpacity, setOptOpacity] = React.useState(null);
       const [playing, setPlaying] = React.useState(false);
@@ -2688,7 +2717,7 @@ window.__ModuleLoader__.load({
           setChecking(false);
         }
       };
-      const [meta, setMeta] = React.useState({ strokes: 0, redo: 0, layers: [], activeLayer: null, background: '#ffffff', width: 1024, height: 1024 });
+      const [meta, setMeta] = React.useState({ strokes: 0, redo: 0, layers: [], groups: [], activeLayer: null, background: '#ffffff', width: 1024, height: 1024 });
       const viewportRef = React.useRef(null);
       const viewRef = React.useRef({ scale: 1, x: 0, y: 0 });
       const panRef = React.useRef(null);
@@ -2751,16 +2780,32 @@ window.__ModuleLoader__.load({
         const layers = (doc.layers || []).map((l) => ({
           id: l.id,
           name: l.name,
+          role: l.role || 'base',
+          groupId: l.groupId || null,
           visible: l.visible !== false,
           opacity: l.opacity === undefined ? 1 : l.opacity,
           blend: l.blend || 'normal',
+          clipTo: l.clipTo || null,
+          lockAlpha: l.lockAlpha === true,
+          hue: l.hue || 0,
+          grade: l.grade || null,
           count: (l.strokes || []).length,
           image: Boolean(l.image && l.image.file),
+          ready: (l.strokes || []).length > 0 || Boolean(l.image && l.image.file),
         }));
         setMeta({
           strokes: layers.reduce((n, l) => n + l.count, 0),
           redo: (doc.redo || []).length,
           layers,
+          groups: (doc.groups || []).map((g) => ({
+            id: g.id,
+            name: g.name,
+            kind: g.kind,
+            visible: g.visible !== false,
+            locked: g.locked === true,
+            opacity: g.opacity === undefined ? 1 : g.opacity,
+            collapsed: g.collapsed === true,
+          })),
           activeLayer: doc.activeLayer,
           background: doc.background || '#ffffff',
           width: doc.width || 1024,
@@ -3594,70 +3639,87 @@ window.__ModuleLoader__.load({
                 gap: 3,
               },
             },
-              [...meta.layers].reverse().map((l) => {
-                const isActive = l.id === meta.activeLayer;
-                return h('div', {
-                  key: l.id,
-                  onClick: () => onOp('layer.set', { id: l.id, patch: { active: true } }),
-                  style: {
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    padding: '4px 5px',
-                    borderRadius: 7,
-                    cursor: 'pointer',
-                    border: `1px solid ${isActive ? 'var(--dsw-alias-brand-primary, #4c8bf5)' : 'transparent'}`,
-                    background: isActive
-                      ? 'var(--dsw-alias-button-ghost-active-fill, rgba(76,139,245,0.14))'
-                      : 'transparent',
-                    opacity: l.visible ? 1 : 0.55,
-                  },
-                },
-                  h('button', {
-                    type: 'button',
-                    title: t('layerVisibility'),
+              (() => {
+                const byGroup = new Map();
+                for (const l of meta.layers) {
+                  const key = l.groupId || 'g_color';
+                  if (!byGroup.has(key)) byGroup.set(key, []);
+                  byGroup.get(key).push(l);
+                }
+                const layerRow = (l) => {
+                  const isActive = l.id === meta.activeLayer;
+                  return h('div', {
+                    key: l.id,
+                    onClick: () => onOp('layer.set', { id: l.id, patch: { active: true } }),
                     style: {
-                      border: 'none',
-                      background: 'transparent',
-                      color: 'var(--dsw-alias-label-secondary, inherit)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '4px 5px',
+                      borderRadius: 7,
                       cursor: 'pointer',
-                      padding: 0,
-                      fontSize: 12,
-                      flex: '0 0 14px',
+                      border: `1px solid ${isActive ? 'var(--dsw-alias-brand-primary, #4c8bf5)' : 'transparent'}`,
+                      background: isActive
+                        ? 'var(--dsw-alias-button-ghost-active-fill, rgba(76,139,245,0.14))'
+                        : 'transparent',
+                      opacity: l.visible ? 1 : 0.55,
                     },
-                    onClick: (e) => {
-                      e.stopPropagation();
-                      onOp('layer.set', { id: l.id, patch: { visible: !l.visible } });
-                    },
-                  }, l.visible ? '◉' : '○'),
-                  h(LayerThumb, { layerId: l.id, sig: `${l.count}:${l.image ? 'img' : 'vec'}`, docRef, rev: revision }),
-                  h('div', { style: { flex: '1 1 auto', minWidth: 0 } },
-                    h('div', {
-                      style: {
-                        fontSize: 11.5,
-                        fontWeight: isActive ? 600 : 400,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
+                  },
+                    h('button', {
+                      type: 'button',
+                      title: t('layerVisibility'),
+                      style: { border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-secondary, inherit)', cursor: 'pointer', padding: 0, fontSize: 12, flex: '0 0 14px' },
+                      onClick: (e) => {
+                        e.stopPropagation();
+                        onOp('layer.set', { id: l.id, patch: { visible: !l.visible } });
                       },
-                    }, l.name),
-                    h('div', {
-                      style: {
-                        fontSize: 10,
-                        color: 'var(--dsw-alias-label-tertiary, inherit)',
-                        display: 'flex',
-                        gap: 6,
-                        overflow: 'hidden',
-                        whiteSpace: 'nowrap',
-                      },
-                    },
-                      h('span', null, l.image ? 'IMG' : `${l.count} ${t('strokes')}`),
-                      l.opacity < 1 ? h('span', null, `${Math.round(l.opacity * 100)}%`) : null,
-                      l.blend === 'multiply' ? h('span', null, t('blendMultiply')) : null,
+                    }, l.visible ? '◉' : '○'),
+                    h(LayerThumb, { layerId: l.id, sig: `${l.count}:${l.image ? 'img' : 'vec'}`, docRef, rev: revision }),
+                    h('div', { style: { flex: '1 1 auto', minWidth: 0 } },
+                      h('div', { style: { fontSize: 11.5, fontWeight: isActive ? 600 : 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, l.name),
+                      h('div', { style: { fontSize: 10, color: 'var(--dsw-alias-label-tertiary, inherit)', display: 'flex', gap: 6, overflow: 'hidden', whiteSpace: 'nowrap' } },
+                        h('span', null, l.image ? 'IMG' : `${l.count} ${t('strokes')}`),
+                        h('span', null, l.role),
+                        l.clipTo ? h('span', null, '↳') : null,
+                        l.lockAlpha ? h('span', null, 'α•') : null,
+                        l.opacity < 1 ? h('span', null, `${Math.round(l.opacity * 100)}%`) : null,
+                        l.blend !== 'normal' ? h('span', null, l.blend) : null,
+                      ),
                     ),
-                  ),
-                );
-              }),
+                  );
+                };
+                const rows = [];
+                const groupDefs = (meta.groups || []).slice().reverse();
+                const groupIds = new Set(groupDefs.map((g) => g.id));
+                for (const g of groupDefs) {
+                  const items = byGroup.get(g.id) || [];
+                  const collapsed = collapsedGroups[g.id] || g.collapsed;
+                  rows.push(h('div', {
+                    key: `g-${g.id}`,
+                    style: { display: 'flex', alignItems: 'center', gap: 5, padding: '3px 4px', fontSize: 10.5, fontWeight: 700, color: 'var(--dsw-alias-label-tertiary, inherit)', borderTop: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.15))', marginTop: 2 },
+                  },
+                    h('button', {
+                      type: 'button',
+                      style: { border: 'none', background: 'transparent', cursor: 'pointer', padding: 0, fontSize: 11, color: 'inherit' },
+                      onClick: () => setCollapsedGroups((prev) => ({ ...prev, [g.id]: !collapsed })),
+                    }, collapsed ? '▸' : '▾'),
+                    h('button', {
+                      type: 'button',
+                      title: t('layerVisibility'),
+                      style: { border: 'none', background: 'transparent', cursor: 'pointer', padding: 0, fontSize: 11, color: 'inherit' },
+                      onClick: (e) => {
+                        e.stopPropagation();
+                        onOp('layer.group', { groupId: g.id, visible: !g.visible });
+                      },
+                    }, g.visible ? '◉' : '○'),
+                    h('span', { style: { flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `${g.name} · ${items.length}`),
+                  ));
+                  if (!collapsed) rows.push(...items.slice().reverse().map(layerRow));
+                }
+                const rest = meta.layers.filter((l) => !groupIds.has(l.groupId || 'g_color')).slice().reverse();
+                rows.push(...rest.map(layerRow));
+                return rows;
+              })(),
             ),
             activeLayer
               ? h('div', {
@@ -3710,6 +3772,72 @@ window.__ModuleLoader__.load({
                   h('option', { value: 'soft-light' }, t('blendSoftLight')),
                   h('option', { value: 'linear-dodge' }, t('blendLinearDodge')),
                 ),
+                h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 11 } },
+                  h('label', { style: { display: 'flex', gap: 3, alignItems: 'center' }, title: t('lockAlphaHint') },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: activeLayer.lockAlpha === true,
+                      onChange: (e) => onOp('layer.set', { id: activeLayer.id, patch: { lockAlpha: e.target.checked } }),
+                    }),
+                    'α•',
+                  ),
+                  h('span', { style: { color: 'var(--dsw-alias-label-tertiary, inherit)' } }, 'hue'),
+                  h('input', {
+                    type: 'number',
+                    min: -180,
+                    max: 180,
+                    step: 10,
+                    value: activeLayer.hue || 0,
+                    onChange: (e) => onOp('layer.set', { id: activeLayer.id, patch: { hue: Number(e.target.value) } }),
+                    style: { width: 54, boxSizing: 'border-box', borderRadius: 5, border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.3))', background: 'transparent', color: 'inherit', padding: '1px 3px', font: 'inherit' },
+                  }),
+                ),
+                h('select', {
+                  value: activeLayer.clipTo || '',
+                  onChange: (e) => onOp('layer.set', { id: activeLayer.id, patch: { clipTo: e.target.value || null } }),
+                  style: { width: '100%', boxSizing: 'border-box', borderRadius: 7, border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.3))', background: 'var(--dsw-alias-bg-layer-3, rgba(127,127,127,0.1))', color: 'var(--dsw-alias-label-primary, inherit)', padding: '3px 6px', font: 'inherit' },
+                },
+                  h('option', { value: '' }, 'clip：无'),
+                  h('option', { value: 'role:base' }, 'clip → 固有色（全部部件）'),
+                  h('option', { value: 'role:highlight' }, 'clip → 高光'),
+                  h('option', { value: 'role:line' }, 'clip → 精线稿'),
+                  ...meta.layers.filter((l) => l.id !== activeLayer.id).map((l) => h('option', { key: l.id, value: l.id }, `clip → ${l.name}`)),
+                ),
+                activeLayer.role === 'grade'
+                  ? h('div', { style: { display: 'flex', gap: 4, fontSize: 10 } },
+                    ...[['brightness', -1, 1, 0.05], ['contrast', 0, 3, 0.05], ['saturation', 0, 3, 0.05], ['hue', -180, 180, 5]].map(([key, min, max, step]) => h('label', { key, style: { flex: '1 1 0', display: 'flex', flexDirection: 'column', gap: 1, color: 'var(--dsw-alias-label-tertiary, inherit)' } },
+                      key,
+                      h('input', {
+                        type: 'number',
+                        min,
+                        max,
+                        step,
+                        value: (activeLayer.grade && activeLayer.grade[key]) ?? (key === 'brightness' ? 0 : (key === 'hue' ? 0 : 1)),
+                        onChange: (e) => onOp('layer.set', { id: activeLayer.id, patch: { grade: { ...(activeLayer.grade || { brightness: 0, contrast: 1, saturation: 1, hue: 0 }), [key]: Number(e.target.value) } } }),
+                        style: { width: '100%', boxSizing: 'border-box', font: 'inherit', padding: '1px 2px', borderRadius: 4, border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.3))', background: 'transparent', color: 'inherit' },
+                      }),
+                    )),
+                  )
+                  : null,
+                h('button', {
+                  type: 'button',
+                  style: { ...pill, padding: '4px 8px' },
+                  onClick: async () => {
+                    try {
+                      const res = await fetch(`${API}/check`);
+                      setCheckReport(await res.json());
+                    } catch {
+                      setCheckReport({ ok: false, error: '自检失败' });
+                    }
+                  },
+                }, '自检'),
+                checkReport
+                  ? h('div', { style: { fontSize: 10, lineHeight: 1.45, color: 'var(--dsw-alias-label-tertiary, inherit)', maxHeight: 96, overflowY: 'auto' } },
+                    checkReport.ok
+                      ? [h('div', { key: 'b' }, `06 固有色覆盖 ${checkReport.baseCoveragePct}%`), ...((checkReport.warnings || []).length ? checkReport.warnings.map((w, i) => h('div', { key: `w${i}`, style: { color: '#d97706' } }, w)) : [h('div', { key: 'ok' }, '没有层超载，可以继续')])]
+                      : (checkReport.error || '自检失败'),
+                  )
+                  : null,
                 h('div', { style: { display: 'flex', gap: 6 } },
                   h('button', {
                     type: 'button',

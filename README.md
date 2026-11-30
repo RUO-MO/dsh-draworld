@@ -11,7 +11,7 @@
 - 两个入口：左栏「画界」整页画板，或右栏一个边聊边画的画布标签页，共用同一份画布。
 - 32 支参数化笔刷、8 个分类、13 种落笔方式，笔笔有压感。
 - 图层：缩略图、显隐、不透明度、正片叠底、真擦除（擦成透明，露出下层）。
-- 模型侧一个 `paint_canvas` 工具，23 个动作覆盖画、改、看、导出、新建。
+- 模型侧一个 `paint_canvas` 工具，24 个动作覆盖画、改、看、导出、新建。
 - **按会话绑定**：只有打开过画界的会话才拿得到画布工具，别的会话不会被画布协议带偏。
 
 ## 安装
@@ -160,12 +160,13 @@ https://github.com/RUO-MO/dsh-draworld
 
 ## 模型接口
 
-`paint_canvas` 一个工具，`action` 23 个：
+`paint_canvas` 一个工具，`action` 24 个：
 
 | 动作 | 说明 |
 |---|---|
-| `doc` | 看尺寸、图层、笔迹数、颜色、内容范围、版本；图层带 `image` 就是图片层 |
-| `copy` | **一键复刻**：`style=lineart/flat/anime/paint`。lineart/flat/anime 走「抽轮廓 + 区域配色」，建「色块 / 线稿」两层，并顺带跑 compare 返回覆盖率；`colors`、`minFill` 可调；`mode` 不传则自动判断参考图是线稿还是照片（回报 `mode`、`inkRatio`）；描线默认做**三次贝塞尔拟合**（`fit=false` 退回磨圆 `smooth=0~3`）；每根线按量出来的**原线宽**落笔，`splitLines=true` 再把粗细分到「线稿 / 粗线」两层。<br>**`style=paint`（0.1.43 起是画师五步，不再按网格采样）**：① **铺底**——k-means 并成 `paintColors`（默认 8）档大色，`paintBlocks` 默认 120 块**大色块 fill** 起铺，不足 95% 覆盖率按面积补到 400 块、四边连通的白背景整块剔除；② **塑形**——按 **RGB 结构张量**方向场铺中大笔，顺形体走向、跨 2~4 格、宽而半透明，带起收笔压感；③ **过渡**——只在明暗交界补中间色，冷暖两色从原图采、隔格交替；④ **收边**——色阶边界落短硬笔（ΔL 或色度任一过线才描，浅色内轮廓也能出来）；⑤ **点睛**——最亮、对比最强处点小高光。默认映射到 v3 图层栈的「固有色平铺(base) / 一级暗部(shadow1·multiply) / 二级暗部(shadow2·multiply) / 精线稿(line·multiply) / 高光(highlight·screen)」**5 层**，每层可单独显隐，也可用 `paintStages="base,edge"` 只重跑某几步；总笔数默认 2000（按塑形 50% / 过渡 25% / 收边 20% / 点睛 5% 分，改大是真变多），`paintStep` 默认 10，`paintMinLum` 调白底阈值。paint 固定走**宿主侧**引擎（有面板也一样），回报 `computedBy:"host"`、`paintLayers`、`paintStats`（估算覆盖率、场强、丢弃色块数） |
+| `doc` | 看尺寸、组、图层 role/blend/clipTo/lockAlpha/ready、笔迹数、内容范围、版本 |
+| `check` | 关层自检：逐层隐藏 diff（impactPct）+ 06 固有色覆盖率 + 超载警告 |
+| `copy` | **一键复刻**：`style=lineart/flat/anime/paint`。lineart/flat/anime 走「抽轮廓 + 区域配色」，建「色块 / 线稿」两层，并顺带跑 compare 返回覆盖率；`colors`、`minFill` 可调；`mode` 不传则自动判断参考图是线稿还是照片（回报 `mode`、`inkRatio`）；描线默认做**三次贝塞尔拟合**（`fit=false` 退回磨圆 `smooth=0~3`）；每根线按量出来的**原线宽**落笔，`splitLines=true` 再把粗细分到「线稿 / 粗线」两层。<br>**`style=paint`（0.1.45 起是完整 14 层栈）**：构图草稿 → 精线稿 → 线稿上色（clipTo line + lockAlpha）→ 闭塞线 → 固有色五部件（皮肤/头发/上装/下装/道具，色阶+位置拆分）→ 一级暗部/二级暗部（tone map、multiply）→ 铺光（overlay）→ 材质纹理（程序纸纹、clipTo base）→ 高光（screen、clipTo base）→ 镭射（clipTo highlight、linear-dodge）→ 氛围（overlay）→ 调色（参数化）。默认全跑，`paintStages` 可只选几步；总笔数默认 4000；`paintColors`/`paintBlocks` 调固有色，`paintStep` 调笔距。paint 固定走**宿主侧**，回报 `computedBy:"host"`、`paintLayers`（每层 role/blend/clipTo）、`paintStats` |
 | `posterize` | **彩图复刻成图**：先 k-means 量化成 `colors` 档（2~12，默认 8），再把每一色的连通区按 marching squares 轮廓各自落成一块可编辑填色（大块先垫、小块压上；细长条不过滤，避免交界白缝），建「色块」层；`lines=true` 顺手把色块边界描成「线稿」层。**彩稿用这个，别用 `copy`**——`copy` 的墨迹阈值会把黑袍当一整块墨，只出 160 根长线。`minArea`（默认面积/4000）、`maxFills`（默认 1600）、`tolerance`、`colors` 可调。**0.1.42 起固定走宿主侧**（面板开着也能用，不再报「未知像素任务」） |
 | `fix` | **自动补漏**：只看 compare 的 `topGaps` 重描最漏的几块，`target=90`、`maxRounds=3`，达标或没得补就停，返回每轮数字；落在色块洞里（高光）的缺口会跳过（`skippedHoles`） |
 | `fill` | **点一下填色**：`x`、`y` 是区域内的种子点，边界取现有笔迹，颜色默认取参考图该点并映射到主色；`color`、`rect`、`fillLayer` 可调；区域里的洞按轮廓嵌套自动挖掉（`evenodd` 填充） |
@@ -203,19 +204,30 @@ https://github.com/RUO-MO/dsh-draworld
 
 **复刻一张图**的闭环：彩稿分两种走法——平涂/线色分明的走 `posterize`（色阶分区铺色 ± 边界线稿）；厚涂、渐变、火焰、毛发这种没有闭合边界的走 `copy style=paint`（五步铺色，默认 5 层、约 2000 笔）；纯线稿走 `copy`/`trace` → 再 `fix` 补漏；想手工精修再按 `ref` 看细节 → `palette` 定配色 → `trace` 抽轮廓 → `pick` 确认某点在不在线上 → `draw`（长线用 `batches`）→ `view layer=… rect=… zoom=2` 看自己那块 → `compare` 看差多少（`coveragePct` 往 90+ 推、`extraPct` 压下去）→ 收尾前 `snapshot` 兜底。整段流程与协议文本都写进了会话提示词，模型看得到。
 
-**`style=paint` 五步复刻出来的样子**（1080×1440 彩稿 → 固有色 400 块 + 暗部/线稿/高光约 2000 笔；v3 层缓冲合成，shadow/line 走 multiply、highlight 走 screen，全矢量可编辑，无图片层）：
+**`style=paint` 14 层栈复刻出来的样子**（1080×1440 彩稿 → 14 层：固有色 400 块 + 暗部/线稿/纹理/高光等约 3900 笔；v3 层缓冲合成，shadow/line 走 multiply、highlight 走 screen，全矢量可编辑，无图片层）：
 
 ![笔触复刻](docs/assets/paint-replica.png)
 
-| 层 | 做什么 | 主要参数 |
-|---|---|---|
-| 固有色平铺（`base`） | k-means 大色区 + 大色块 `fill` 铺满剪影；不足 95% 覆盖率自动补，白背景连通域整块剔除 | `paintColors`（色区数，默认 8）、`paintBlocks`（初始块数 120，上限 400）、`paintBaseMinArea`（面积/6000） |
-| 一级暗部（`shadow1·multiply`） | 沿 **RGB 结构张量** 方向场铺中大笔：顺形体走向、跨 2~4 格、宽而半透明、带起收笔压感 | `paintStep`（笔距基准，默认 10）、`maxStrokes`（总预算，默认 2000） |
-| 二级暗部（`shadow2·multiply`） | 只在明暗交界补中间色，冷暖两色从原图采、隔格交替 | 同上 |
-| 精线稿（`line·multiply`） | 色阶边界落短硬笔；两侧色差太小（只是渐变接缝）不描；渲染时 base 会让位给线 | `paintEdgeMinLength`、`paintEdgeMaxLines` |
-| 高光（`highlight·screen`） | 只在最亮、对比最强处点小高光，笔数最少 | 总预算的 5% |
+| # | 层 / role | 算法怎么填 | 默认 blend |
+|---|---|---|---|
+| 01 | 构图草稿 `sketch` | 色阶边界粗折线，锁定 + 0.35 透明度 | normal |
+| 02 | 透视辅助 `perspective` | 空层等人画（`ready:false`） | normal |
+| 03 | 精线稿 `line` | 色阶边界短硬笔，ΔL/Δchroma 过线才描 | multiply |
+| 04 | 线稿上色 `lineColor` | 复用 03 线形、取原图局部色；`clipTo: role:line` + `lockAlpha` | normal |
+| 05 | 闭塞线 `occlusion` | tone map 比固有色暗 35+ 的窄缝，短笔 | multiply |
+| 06a–e | 固有色 `base` 五部件 | 皮肤/头发/上装/下装/道具，色阶连通域 + 位置启发式拆分；大色块 fill + 覆盖率贪心 | normal |
+| 07 | 一级暗部 `shadow1` | 结构张量方向场上的中大笔，只画 tone<−4 的暗区 | multiply |
+| 08 | 二级暗部 `shadow2` | 更深的明暗交界（tone<−8），小笔补 | multiply |
+| 09 | 铺光大关系 `lightblock` | 亮区（tone>8）宽笔、低透明度 | overlay |
+| 10 | 材质纹理 `texture` | 程序纸纹碎笔，`clipTo: role:base` | normal |
+| 11 | 高光 `highlight` | 最亮/对比最强点，`clipTo: role:base` | screen |
+| 12 | 镭射反光 `iridescent` | 沿高光位置按 x 做色相渐变，`clipTo: role:highlight` | linear-dodge |
+| 13 | 氛围光效 `atmosphere` | 画面边缘大范围宽笔 | overlay |
+| 14 | 调色调整 `grade` | 参数化 brightness/contrast/saturation/hue，不产生笔迹 | — |
 
-五步各成一层（role 决定 z 高度与 blend），可单独显隐；`paintStages="base,edge"` 只跑其中两步（同名层会先清空再落，不会越叠越厚）。方向场是结构张量 `J=[Ix²,IxIy;IxIy,Iy²]` 平滑后取主轴再旋 90°——张量主轴在边缘处垂直于边缘，旋转后正好沿形体/等色线，所以不会在明暗交界处横着甩笔。
+14 层全部由 `role` 决定 z 高度与默认 blend；`paintStages` 可只跑其中几步（默认全跑）。09/10/12/13 是近似层，觉得过头就用 `paintStages` 关掉或调 `maxStrokes`。方向场是结构张量 `J=[Ix²,IxIy;IxIy,Iy²]` 平滑后取主轴再旋 90°，所以笔触沿形体/等色线走。
+
+**自检**：`action=check`（面板图层栏也有「自检」按钮）逐层隐藏做 diff，返回每层 `impactPct`、06 固有色覆盖率和警告（变化 >35% 的层建议拆；06 <85% 先别进高光/纹理）。
 
 **大批落笔能边画边看（0.1.40 起）**：`copy` / `draw batches` 不再一次性把几千笔塞进文档末尾才刷新，而是每 120 笔一块写进去、中间让出事件循环，同时 `state.painting = {layer, done, total}` 通过 `GET /canvas-api/doc` 的 `painting` 字段给面板。侧边标签页的进度条（左上角 ✎ 层名 + `800/3000`）就是读这个字段，停顿和「卡住不动」能一眼分清。
 
@@ -281,6 +293,8 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 
 ## 版本与发布
 
+**0.1.45**：paint 补齐 14 层栈——01 构图草稿、02 透视空层、03 精线稿、04 线稿上色（clipTo line + lockAlpha）、05 闭塞线、06a–e 固有色五部件、07/08 两级暗部（tone map）、09 铺光、10 程序纹理、11 高光（clipTo base）、12 镭射反光（clipTo highlight）、13 氛围、14 调色层；`clipTo` 支持 `role:` 并集；面板加组折叠/组显隐、blend/lockAlpha/hue/clipTo/grade 控件与「自检」；新增 `action=check` 与 `/canvas-api/check`。
+
 **0.1.44**：图层模型升级 v3——组 + role + `blend/clipTo/lockAlpha/hue`；宿主与面板渲染都改层缓冲合成（同一层 20 笔 multiply 只压一次）；`clipTo` 跨组掩码、`lockAlpha` 按基线裁点、`hue` 只转本层；旧文档按 role 迁移重排；paint 五步映射到 固有色/一级暗部/二级暗部/精线稿/高光（multiply/screen），base 给 line 让位；补 `tools/layer-render-test.mjs` 与 `tools/migrate-test.mjs`。
 
 **0.1.43**：按四十二点评审重做 paint 内核——铺底 120→400 块（覆盖率贪心、白背景按四边连通域剔除、同色描边堵缝）；排序改成浅色先铺/深色后压；亮部不再被 `whiteFrac`/亮度门槛整片排除；过渡冷暖取色要求对侧 `whiteFrac<0.15`；收边改 ΔL/Δchroma 判据、暗侧原色×0.7、按 path 长度分配配额、法向 5 点取样；取色改量化众数、步长≤2；方向场改 RGB 三通道张量 + 双角插值；caps 真跟 `maxStrokes` 挂钩（默认 2000）；笔迹改单向+逐点压感、相干度/转角自适应；`paint` 跳过无用的 trace；彩稿验收改覆盖率+色差（ΔE 近似）；`fix` 在 paint 画布上直接拒绝；重跑前自动 snapshot。
@@ -312,5 +326,7 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 - 线宽沿法线量、上限 16px：极粗的块面会被量宽，此时给 `size` 或用 `splitLines` 把它单独分到「粗线」层。
 - `trace` 抽的是「墨迹边界」不是中心线：线很粗或图很糊时，描出来会略微偏外；`tolerance` 给到 2~4 通常能压成一条线。
 - v3 图层栈目前做到「组 + role + blend/clipTo/lockAlpha/hue」与层缓冲合成：面板还没有组折叠 UI、06 部件拆分（06a–06e）、10/12/13 加密层、09 铺光、14 参数化调色，也没有「关层自检 / 草稿可见检测」。
-- 文档体积仍是整份 `doc.json`（没有按层分文件），14 层 × 数百笔时写盘会变慢；空层已不写 `strokes`，但分文件留到下一版。\n- `copy style=paint` 的铺底默认 120 块、上限 400 块；极复杂彩稿可能到不了 95% 覆盖率，纯白袍/高光区本来就不计面积。重跑某一步会先 snapshot 再清空同名层，手画的笔迹要另存或改层名。\n- 会话绑定对「打开画界之后」的请求生效；attach 成功的那一轮如果看不到 `paint_canvas`，它会在**下一轮**工具表里出现（运行中的 agent 不会动态长出新工具），这一轮可以先用 `/canvas-api/*` 顶着。`POST /attach` 的回报里带 `note` 说明。
+- 文档体积仍是整份 `doc.json`（没有按层分文件），14 层 × 数百笔时写盘会变慢；空层已不写 `strokes`，但分文件留到下一版。
+- `copy style=paint` 的铺底默认 120 块、上限 400 块；极复杂彩稿可能到不了 95% 覆盖率，纯白袍/高光区本来就不计面积。重跑某一步会先 snapshot 再清空同名层，手画的笔迹要另存或改层名。
+- 会话绑定对「打开画界之后」的请求生效；attach 成功的那一轮如果看不到 `paint_canvas`，它会在**下一轮**工具表里出现（运行中的 agent 不会动态长出新工具），这一轮可以先用 `/canvas-api/*` 顶着。`POST /attach` 的回报里带 `note` 说明。
 - 界面代码改动后需要刷新一次页面才会生效；宿主代码改动需要停用再启用插件。

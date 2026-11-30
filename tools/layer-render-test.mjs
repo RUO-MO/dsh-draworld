@@ -54,4 +54,22 @@ const hidden = await rasterDoc(docOf([
 if (px(hidden, 60, 60)[3] !== 0) throw new Error(`组隐藏没生效：${px(hidden, 60, 60)}`);
 console.log('ok 组隐藏', px(hidden, 60, 60));
 
+// 5) clipTo role:base 取所有固有色部件的并集
+const unionClip = await rasterDoc(docOf([
+  fullFill('b1', 'base', '#ff0000', [0, 0, 50, 120]),
+  fullFill('b2', 'base', '#ff0000', [70, 0, 50, 120]),
+  fullFill('t', 'texture', '#00ff00', [0, 0, 120, 120], { clipTo: 'role:base' }),
+]), { resolve: () => '' });
+if (px(unionClip, 60, 60)[3] !== 0 || px(unionClip, 20, 60)[3] === 0) throw new Error(`role:base clip 不对：${px(unionClip, 60, 60)} ${px(unionClip, 20, 60)}`);
+console.log('ok clipTo role:base 并集', px(unionClip, 20, 60), px(unionClip, 60, 60));
+
+// 6) 调色层只影响它下面的合成
+const plainGray = await rasterDoc(docOf([fullFill('b', 'base', '#808080')]), { resolve: () => '' });
+const graded = await rasterDoc(docOf([
+  fullFill('b', 'base', '#808080'),
+  { id: 'g', name: 'g', role: 'grade', groupId: 'g_final', visible: true, opacity: 1, grade: { brightness: 0.2, contrast: 1, saturation: 1, hue: 0 }, strokes: [] },
+]), { resolve: () => '' });
+if (!(px(graded, 60, 60)[0] > px(plainGray, 60, 60)[0])) throw new Error(`调色层没生效：${px(graded, 60, 60)}`);
+console.log('ok grade 提亮', px(graded, 60, 60));
+
 console.log('all layer tests passed');

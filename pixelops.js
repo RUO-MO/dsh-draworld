@@ -37,11 +37,19 @@ function lumAt(data, w, h, x, y) {
  */
 
 const PAINT_STAGES = [
-  { key: "base", name: "铺底", kind: "fill" },
-  { key: "block", name: "塑形", kind: "brush", brush: "hard" },
-  { key: "blend", name: "过渡", kind: "brush", brush: "softround" },
-  { key: "edge", name: "收边", kind: "brush", brush: "liner" },
-  { key: "accent", name: "点睛", kind: "brush", brush: "glow" },
+  { key: "base", name: "固有色平铺", kind: "fill" },
+  { key: "block", name: "一级暗部", kind: "brush", brush: "hard" },
+  { key: "blend", name: "二级暗部", kind: "brush", brush: "softround" },
+  { key: "edge", name: "精线稿", kind: "brush", brush: "liner" },
+  { key: "accent", name: "高光", kind: "brush", brush: "glow" },
+  { key: "sketch", name: "构图草稿", kind: "brush", brush: "pencil" },
+  { key: "lineColor", name: "线稿上色", kind: "brush", brush: "liner" },
+  { key: "occlusion", name: "闭塞线", kind: "brush", brush: "hard" },
+  { key: "lightblock", name: "铺光大关系", kind: "brush", brush: "softround" },
+  { key: "texture", name: "材质纹理", kind: "brush", brush: "pencil" },
+  { key: "iridescent", name: "镭射反光", kind: "brush", brush: "glow" },
+  { key: "atmosphere", name: "氛围光效", kind: "brush", brush: "airbrush" },
+  { key: "grade", name: "调色调整", kind: "grade" },
 ];
 const PAINT_STAGE_KEYS = PAINT_STAGES.map((s) => s.key);
 
@@ -67,10 +75,18 @@ function parsePaintStages(value) {
   if (words.length === 0) return new Set(PAINT_STAGE_KEYS);
   const aliases = {
     under: "base", base: "base", fill: "base",
-    block: "block", shape: "block",
-    blend: "blend", transition: "blend",
+    block: "block", shape: "block", shadow1: "block",
+    blend: "blend", transition: "blend", shadow2: "blend",
     edge: "edge", line: "edge", outline: "edge",
     accent: "accent", highlight: "accent", light: "accent",
+    sketch: "sketch", draft: "sketch",
+    linecolor: "lineColor", colorline: "lineColor",
+    occlusion: "occlusion", ao: "occlusion",
+    lightblock: "lightblock", lighting: "lightblock",
+    texture: "texture", grain: "texture",
+    iridescent: "iridescent", rainbow: "iridescent",
+    atmosphere: "atmosphere", ambient: "atmosphere",
+    grade: "grade", tone: "grade",
   };
   const out = new Set();
   for (const word of words) {
@@ -417,6 +433,89 @@ function paintFlowPath(field, w, h, x, y, length, angle, count) {
   return pts;
 }
 
+function hexToRgb(hex) {
+  const s = String(hex || "").replace("#", "");
+  return [parseInt(s.slice(0, 2), 16) || 0, parseInt(s.slice(2, 4), 16) || 0, parseInt(s.slice(4, 6), 16) || 0];
+}
+
+/** 每个像素相对「所属色阶」亮多少/暗多少：负=暗部，正=亮部。 */
+function buildToneMap(cut, paletteHex) {
+  const { w, h, data } = cut;
+  const tone = new Int16Array(w * h);
+  const pal = (paletteHex || []).map(hexToRgb);
+  if (pal.length === 0) return tone;
+  for (let p = 0, i = 0; p < w * h; p += 1, i += 4) {
+    if (data[i + 3] < 16) continue;
+    const r = data[i], g = data[i + 1], b = data[i + 2];
+    let best = 0;
+    let bestD = Infinity;
+    for (let k = 0; k < pal.length; k += 1) {
+      const d = (r - pal[k][0]) ** 2 + (g - pal[k][1]) ** 2 + (b - pal[k][2]) ** 2;
+      if (d < bestD) {
+        bestD = d;
+        best = k;
+      }
+    }
+    tone[p] = Math.round(rgbLum(r, g, b) - rgbLum(pal[best][0], pal[best][1], pal[best][2]));
+  }
+  return tone;
+}
+
+/** 铺底按「颜色 + 位置」拆部件；拆错不致命，上层 clip 到整组兜底。 */
+function splitFillParts(fills, w, h) {
+  const parts = { skin: [], hair: [], top: [], bottom: [], prop: [] };
+  for (const fill of fills) {
+    const [r, g, b] = hexToRgb(fill.color);
+    const [cx, cy] = polygonCentroid(fill.points);
+    const y = cy / h;
+    const x = cx / w;
+    const lum = rgbLum(r, g, b);
+    let key;
+    if (r - b > 18 && lum > 70 && y < 0.78 && x > 0.12 && x < 0.88) key = "skin";
+    else if (lum < 70 && y < 0.45) key = "hair";
+    else if (y > 0.62) key = "bottom";
+    else if (x < 0.12 || x > 0.88) key = "prop";
+    else key = "top";
+    parts[key].push(fill);
+  }
+  const labels = { skin: "皮肤", hair: "头发", top: "上装", bottom: "下装", prop: "道具" };
+  return Object.keys(parts)
+    .filter((k) => parts[k].length > 0)
+    .map((k) => ({ key: k, name: labels[k], fills: parts[k] }));
+}
+
+/** HSL 色相旋转，给镭射层按 x 位置铺彩虹。 */
+function shiftHueHex(hex, degrees) {
+  const [r0, g0, b0] = hexToRgb(hex).map((v) => v / 255);
+  const max = Math.max(r0, g0, b0);
+  const min = Math.min(r0, g0, b0);
+  let h = 0;
+  let s = 0;
+  const l = (max + min) / 2;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    if (max === r0) h = (g0 - b0) / d + (g0 < b0 ? 6 : 0);
+    else if (max === g0) h = (b0 - r0) / d + 2;
+    else h = (r0 - g0) / d + 4;
+    h /= 6;
+  }
+  h = (h + degrees / 360 + 1) % 1;
+  const hue2rgb = (p, q, t) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const rgb = [hue2rgb(p, q, h + 1 / 3), hue2rgb(p, q, h), hue2rgb(p, q, h - 1 / 3)];
+  return rgbHex(rgb[0] * 255, rgb[1] * 255, rgb[2] * 255);
+}
+
 /** 多边形整体向质心缩 inset 像素：给下面的线稿让出 1px 缝。 */
 function shrinkPolygon(points, inset) {
   if (!(inset > 0)) return points;
@@ -485,6 +584,12 @@ function scaleRgb(rgb, k) {
   return rgb.map((v) => Math.max(0, Math.min(255, Math.round(v * k))));
 }
 
+/** 往白里提亮 t：multiply 层用局部色直接乘会把暗部压死，提亮后再压才接近原图。 */
+function lightenHex(hex, t) {
+  const [r, g, b] = hexToRgb(hex);
+  return rgbHex(r + (255 - r) * t, g + (255 - g) * t, b + (255 - b) * t);
+}
+
 /**
  * 铺底层：色阶量化后的**大色块 fill**。
  * 白背景按「四边连通的纯白域」整块剔除（不再靠面积比例），
@@ -534,27 +639,42 @@ function paintBaseFromBitmap(cut, rect, opts) {
     coverage = subjectPixels ? (coveredArea / subjectPixels) * 100 : 100;
   }
   const shift = (points) => points.map((p) => [Math.round(rect.x + p[0]), Math.round(rect.y + p[1])]);
-  const fills = chosen.map((f) => ({
+  const makeFill = (f) => ({
     color: f.color,
     points: shift(shrinkPolygon(f.points, inset)),
     holes: [],
     area: f.area,
-  }));
-  // 同色描边把 1px 白缝压掉；描边不进 fills 的统计，单独给宿主当 brush 落
+  });
+  const outlineOf = (f) => ({
+    color: f.color,
+    size: 2.4,
+    opacity: 1,
+    points: f.points.concat([f.points[0]]),
+  });
+  const fills = chosen.map(makeFill);
   const outlines = fills.map((f) => ({
     color: f.color,
     size: 2.4,
     opacity: 1,
     points: f.points.concat([f.points[0]]),
   }));
+  // 06a–06e：按颜色 + 位置把铺底拆部件（拆错不致命，上层 clip 到 role:base 兜底）
+  const parts = splitFillParts(chosen, w, h).map((part) => ({
+    key: part.key,
+    name: part.name,
+    fills: part.fills.map(makeFill),
+    outlines: part.fills.map((f) => outlineOf(makeFill(f))),
+  }));
   return {
     fills,
     outlines,
+    parts,
     paths: res.paths || [],
     stats: {
       colorCount,
       minArea,
       fills: fills.length,
+      parts: parts.map((p) => ({ key: p.key, name: p.name, fills: p.fills.length })),
       requestedFills: initialFills,
       candidateFills: candidates.length,
       droppedFills: (res.fills || []).length - fills.length,
@@ -653,7 +773,7 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
   const { w, h, data } = cut;
   const enabled = parsePaintStages(opts.stages);
   const step = Math.max(5, Math.min(40, Math.round(Number(opts.step) || 10)));
-  const maxStrokes = Math.max(200, Math.min(20000, Number(opts.maxStrokes) || 2000));
+  const maxStrokes = Math.max(200, Math.min(40000, Number(opts.maxStrokes) || 4000));
   const whiteCut = Math.min(252, Math.max(225, opts.minLum === undefined ? 246 : Number(opts.minLum)));
   let seed = 20261130;
   const rnd = () => {
@@ -663,32 +783,40 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
   const field = buildDirectionField(cut, Math.max(8, Math.round(step * 1.0)));
   const bgMask = whiteBackgroundMask(cut);
   const stages = [];
-  // 预算真正跟着 maxStrokes 走（不再有 200 的常量硬顶）
+  // 预算真正跟着 maxStrokes 走（不再有常量硬顶）
   const caps = {
-    block: Math.round(maxStrokes * 0.5),
-    blend: Math.round(maxStrokes * 0.25),
-    edge: Math.round(maxStrokes * 0.2),
-    accent: Math.round(maxStrokes * 0.05),
+    block: Math.round(maxStrokes * 0.28),
+    blend: Math.round(maxStrokes * 0.15),
+    edge: Math.round(maxStrokes * 0.12),
+    accent: Math.round(maxStrokes * 0.03),
+    occlusion: Math.round(maxStrokes * 0.05),
+    lightblock: Math.round(maxStrokes * 0.04),
+    texture: Math.round(maxStrokes * 0.1),
+    iridescent: Math.round(maxStrokes * 0.015),
+    atmosphere: Math.round(maxStrokes * 0.015),
   };
 
-  const needQuant = enabled.has("base") || enabled.has("edge");
-  const quant = needQuant ? paintBaseFromBitmap(cut, rect, { ...opts, bgMask, wantEdge: enabled.has("edge") }) : null;
+  const quant = paintBaseFromBitmap(cut, rect, { ...opts, bgMask, wantEdge: true });
+  const toneMap = quant && quant.stats && quant.stats.palette ? buildToneMap(cut, quant.stats.palette) : null;
+  const toneAt = (x, y) => (toneMap ? toneMap[Math.max(0, Math.min(h - 1, Math.round(y))) * w + Math.max(0, Math.min(w - 1, Math.round(x)))] : 0);
 
-  // ① 铺底
+  // ① 铺底（06a–06e 部件）
   if (enabled.has("base")) {
     const fills = quant ? quant.fills : [];
     const outlines = quant ? quant.outlines : [];
     stages.push({
       key: "base",
-      name: "铺底",
+      name: "固有色平铺",
       kind: "fill",
       brush: null,
       fills,
       outlines,
+      parts: quant ? quant.parts : [],
       stats: {
         items: fills.length,
         fills: fills.length,
         outlines: outlines.length,
+        parts: quant && quant.stats ? quant.stats.parts : null,
         droppedFills: quant && quant.stats ? quant.stats.droppedFills : 0,
         colorCount: quant && quant.stats ? quant.stats.colorCount : null,
         posterizeCoveragePct: quant && quant.stats ? quant.stats.coveragePct : null,
@@ -713,6 +841,7 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         if (bgMask[Math.max(0, Math.min(h - 1, Math.round(py))) * w + Math.max(0, Math.min(w - 1, Math.round(px)))]) continue;
         if (s.inkFrac < 0.1) continue;
         if (s.whiteFrac > 0.95) continue;
+        if (toneAt(px, py) > -4) continue; // 一级暗部只画比固有色暗的地方
         const f = sampleField(field, px, py);
         const centerWeight = 1 - 0.35 * Math.hypot((px - cx0) / (w / 2), (py - cy0) / (h / 2));
         const score = 1 + f.mag * 0.12 + s.inkFrac * 8 + centerWeight;
@@ -727,15 +856,15 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
       const pts = trimOnWhite(paintFlowPath(field, w, h, c.x, c.y, len, c.f.angle, count), data, w, h);
       if (pts.length < 2) return null;
       return {
-        color: c.s.inkHex,
+        color: lightenHex(c.s.inkHex, 0.35),
         size: Number(width.toFixed(2)),
-        opacity: Number((0.5 + 0.25 * rnd()).toFixed(2)),
+        opacity: Number((0.35 + 0.18 * rnd()).toFixed(2)),
         points: toCanvas(pts, rect),
       };
     }).filter(Boolean);
     // 浅色先铺、深色后压：亮度降序
     strokes.sort((a, b) => hexLum(b.color) - hexLum(a.color));
-    stages.push({ key: "block", name: "塑形", kind: "brush", brush: "hard", taper: true, minSize: 0.4, strokes, stats: { items: strokes.length, strokes: strokes.length, candidates: cands.length, gap } });
+    stages.push({ key: "block", name: "一级暗部", kind: "brush", brush: "hard", taper: true, minSize: 0.4, strokes, stats: { items: strokes.length, strokes: strokes.length, candidates: cands.length, gap } });
   }
 
   // ③ 过渡：明暗交界补中间色，冷暖从原图采
@@ -753,6 +882,7 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         if (s.whiteFrac > 0.9) continue;
         const f = sampleField(field, px, py);
         if (f.mag < 6) continue;
+        if (toneAt(px, py) > -8) continue; // 二级暗部只补更深的交界
         const ox = Math.cos(f.angle) * gap * 1.4;
         const oy = Math.sin(f.angle) * gap * 1.4;
         const flip = ((x / gap | 0) + (y / gap | 0)) % 2 === 0;
@@ -769,14 +899,14 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
       const pts = trimOnWhite(paintFlowPath(field, w, h, c.x, c.y, len, c.f.angle, 4), data, w, h);
       if (pts.length < 2) return null;
       return {
-        color: c.s.inkHex,
+        color: lightenHex(c.s.inkHex, 0.28),
         size: Number(width.toFixed(2)),
-        opacity: Number((0.45 + 0.18 * rnd()).toFixed(2)),
+        opacity: Number((0.35 + 0.18 * rnd()).toFixed(2)),
         points: toCanvas(pts, rect),
       };
     }).filter(Boolean);
     strokes.sort((a, b) => hexLum(b.color) - hexLum(a.color));
-    stages.push({ key: "blend", name: "过渡", kind: "brush", brush: "softround", taper: true, minSize: 0.45, strokes, stats: { items: strokes.length, strokes: strokes.length, candidates: cands.length } });
+    stages.push({ key: "blend", name: "二级暗部", kind: "brush", brush: "softround", taper: true, minSize: 0.45, strokes, stats: { items: strokes.length, strokes: strokes.length, candidates: cands.length } });
   }
 
   // ④ 收边：色阶边界 → 沿切线的短硬笔；ΔL 或 Δchroma 任一过线就描
@@ -853,7 +983,7 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
       }
     }
     strokes.sort((a, b) => hexLum(b.color) - hexLum(a.color));
-    stages.push({ key: "edge", name: "收边", kind: "brush", brush: "liner", taper: false, strokes, stats: { items: strokes.length, strokes: strokes.length, paths: paths.length } });
+    stages.push({ key: "edge", name: "精线稿", kind: "brush", brush: "liner", taper: false, strokes, stats: { items: strokes.length, strokes: strokes.length, paths: paths.length } });
   }
 
   // ⑤ 点睛：最亮、对比最强的点
@@ -870,6 +1000,7 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         const contrast = s.inkMaxLum - s.minLum;
         const score = s.inkMaxLum - 140 + contrast * 0.6;
         if (s.inkMaxLum < 170 || contrast < 30 || score < 40) continue;
+        if (toneAt(x, y) < 6) continue; // 高光只点比固有色亮的地方
         cands.push({ x, y, s, score });
       }
     }
@@ -891,11 +1022,144 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         points: toCanvas(pts, rect),
       });
     }
-    stages.push({ key: "accent", name: "点睛", kind: "brush", brush: "glow", taper: true, minSize: 0.5, strokes, stats: { items: strokes.length, strokes: strokes.length, candidates: cands.length } });
+    stages.push({ key: "accent", name: "高光", kind: "brush", brush: "glow", taper: true, minSize: 0.5, strokes, stats: { items: strokes.length, strokes: strokes.length, candidates: cands.length } });
   }
 
-  const total = stages.reduce((n, s) => n + (s.kind === "fill" ? s.fills.length : s.strokes.length), 0);
-  const strokeTotal = stages.reduce((n, s) => n + (s.kind === "fill" ? 0 : s.strokes.length), 0);
+  const edgeStage = stages.find((s) => s.key === "edge");
+  const accentStage = stages.find((s) => s.key === "accent");
+
+  // 01 构图草稿：色阶边界的粗折线，低不透明度、锁定
+  if (enabled.has("sketch")) {
+    const strokes = [];
+    for (const path of quant && quant.paths ? quant.paths : []) {
+      if (strokes.length >= 120) break;
+      let length = 0;
+      for (let i = 1; i < path.length; i += 1) length += Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]);
+      if (length < 40) continue;
+      const pts = path.filter((_, i) => i % 3 === 0 || i === path.length - 1).map((p) => [Math.round(rect.x + p[0]), Math.round(rect.y + p[1])]);
+      if (pts.length < 2) continue;
+      strokes.push({ color: "#6b7280", size: 1.8, opacity: 0.5, points: pts });
+    }
+    stages.push({ key: "sketch", name: "构图草稿", kind: "brush", brush: "pencil", opacity: 0.35, locked: true, strokes, stats: { items: strokes.length, strokes: strokes.length } });
+  }
+
+  // 04 线稿上色：复用 03 的线形，颜色取原图；渲染时 clip 到 03、锁定透明像素
+  if (enabled.has("lineColor") && edgeStage && edgeStage.strokes.length > 0) {
+    const strokes = edgeStage.strokes.slice(0, 600).map((line) => {
+      const mid = line.points[Math.floor(line.points.length / 2)];
+      const samp = paintSample(data, w, h, mid[0] - rect.x, mid[1] - rect.y, 3, whiteCut);
+      return {
+        color: samp ? samp.inkHex : line.color,
+        size: Number((line.size * 1.5 + 1).toFixed(2)),
+        opacity: 0.9,
+        points: line.points,
+      };
+    });
+    stages.push({ key: "lineColor", name: "线稿上色", kind: "brush", brush: "liner", clipTo: "role:line", lockAlpha: true, strokes, stats: { items: strokes.length, strokes: strokes.length } });
+  }
+
+  // 05 闭塞线：比固有色暗很多的窄缝/交界
+  if (enabled.has("occlusion")) {
+    const cap = caps.occlusion;
+    const gap = Math.max(5, Math.round(step * 0.6));
+    const strokes = [];
+    for (let y = gap * 0.5; y < h && strokes.length < cap; y += gap) {
+      for (let x = gap * 0.5; x < w && strokes.length < cap; x += gap) {
+        if (bgMask[Math.min(h - 1, Math.round(y)) * w + Math.min(w - 1, Math.round(x))]) continue;
+        if (toneAt(x, y) > -35) continue;
+        const s = paintSample(data, w, h, x, y, gap * 0.8, whiteCut);
+        if (!s || s.inkN === 0) continue;
+        const f = sampleField(field, x, y);
+        const len = 5 + rnd() * 6;
+        const pts = trimOnWhite(paintFlowPath(field, w, h, x, y, len, f.angle, 3), data, w, h);
+        if (pts.length < 2) continue;
+        const dark = scaleRgb(s.dark, 0.45);
+        strokes.push({ color: rgbHex(dark[0], dark[1], dark[2]), size: Number((1.2 + rnd() * 1.2).toFixed(2)), opacity: 0.55, points: toCanvas(pts, rect) });
+      }
+    }
+    stages.push({ key: "occlusion", name: "闭塞线", kind: "brush", brush: "hard", strokes, stats: { items: strokes.length, strokes: strokes.length } });
+  }
+
+  // 09 铺光大关系：比固有色亮的区域，宽而低透明度
+  if (enabled.has("lightblock")) {
+    const cap = caps.lightblock;
+    const gap = Math.max(18, Math.round(step * 2));
+    const strokes = [];
+    for (let y = gap * 0.5; y < h && strokes.length < cap; y += gap) {
+      for (let x = gap * 0.5; x < w && strokes.length < cap; x += gap) {
+        if (bgMask[Math.min(h - 1, Math.round(y)) * w + Math.min(w - 1, Math.round(x))]) continue;
+        if (toneAt(x, y) < 8) continue;
+        const s = paintSample(data, w, h, x, y, gap * 0.9, whiteCut);
+        if (!s || s.inkN === 0) continue;
+        const f = sampleField(field, x, y);
+        const width = gap * (0.8 + 0.3 * rnd());
+        const pts = trimOnWhite(paintFlowPath(field, w, h, x, y, width * 2.2, f.angle, 5), data, w, h);
+        if (pts.length < 2) continue;
+        strokes.push({ color: s.inkHex, size: Number(width.toFixed(2)), opacity: Number((0.08 + 0.08 * rnd()).toFixed(2)), points: toCanvas(pts, rect) });
+      }
+    }
+    stages.push({ key: "lightblock", name: "铺光大关系", kind: "brush", brush: "softround", taper: true, minSize: 0.3, strokes, stats: { items: strokes.length, strokes: strokes.length } });
+  }
+
+  // 10 材质纹理：程序化纸纹/碎笔，渲染时 clip 到 role:base
+  if (enabled.has("texture")) {
+    const cap = caps.texture;
+    const gap = Math.max(5, Math.round(step * 0.7));
+    const strokes = [];
+    for (let y = gap * 0.5; y < h && strokes.length < cap; y += gap) {
+      for (let x = gap * 0.5; x < w && strokes.length < cap; x += gap) {
+        if (rnd() < 0.45) continue;
+        if (bgMask[Math.min(h - 1, Math.round(y)) * w + Math.min(w - 1, Math.round(x))]) continue;
+        const s = paintSample(data, w, h, x, y, gap * 0.7, whiteCut);
+        if (!s || s.inkFrac < 0.1) continue;
+        const f = sampleField(field, x, y);
+        const len = 2 + rnd() * 5;
+        const pts = toCanvas(paintFlowPath(field, w, h, x, y, len, f.angle, 2), rect);
+        if (pts.length < 2) continue;
+        strokes.push({ color: "#8b8f98", size: Number((0.8 + rnd() * 0.8).toFixed(2)), opacity: Number((0.02 + 0.03 * rnd()).toFixed(2)), points: pts });
+      }
+    }
+    stages.push({ key: "texture", name: "材质纹理", kind: "brush", brush: "pencil", clipTo: "role:base", strokes, stats: { items: strokes.length, strokes: strokes.length } });
+  }
+
+  // 12 镭射反光：沿 11 的高光位置铺色相渐变
+  if (enabled.has("iridescent") && accentStage && accentStage.strokes.length > 0) {
+    const strokes = accentStage.strokes.slice(0, 90).map((line) => {
+      const x = line.points[0][0];
+      const color = shiftHueHex(line.color, ((x / w) - 0.5) * 200);
+      return { color, size: Number((line.size * 1.1).toFixed(2)), opacity: 0.18, points: line.points };
+    });
+    stages.push({ key: "iridescent", name: "镭射反光", kind: "brush", brush: "glow", clipTo: "role:highlight", strokes, stats: { items: strokes.length, strokes: strokes.length } });
+  }
+
+  // 13 氛围光效：画面边缘的大范围色光，overlay 很淡
+  if (enabled.has("atmosphere")) {
+    const cap = caps.atmosphere;
+    const stride = Math.max(30, Math.round(Math.min(w, h) / 12));
+    const strokes = [];
+    for (let y = stride * 0.5; y < h && strokes.length < cap; y += stride) {
+      for (let x = stride * 0.5; x < w && strokes.length < cap; x += stride) {
+        const edge = x < w * 0.18 || x > w * 0.82 || y < h * 0.18 || y > h * 0.9;
+        if (!edge) continue;
+        const s = paintSample(data, w, h, x, y, stride * 0.8, whiteCut);
+        if (!s) continue;
+        const f = sampleField(field, x, y);
+        const width = stride * (1.2 + 0.6 * rnd());
+        const pts = paintFlowPath(field, w, h, x, y, width * 2, f.angle, 4);
+        if (pts.length < 2) continue;
+        strokes.push({ color: s.inkHex, size: Number(width.toFixed(2)), opacity: Number((0.03 + 0.03 * rnd()).toFixed(2)), points: toCanvas(pts, rect) });
+      }
+    }
+    stages.push({ key: "atmosphere", name: "氛围光效", kind: "brush", brush: "airbrush", strokes, stats: { items: strokes.length, strokes: strokes.length } });
+  }
+
+  // 14 调色调整：参数化，不产生笔迹；宿主建一个 grade 层
+  if (enabled.has("grade")) {
+    stages.push({ key: "grade", name: "调色调整", kind: "grade", brush: null, grade: { brightness: 0, contrast: 1, saturation: 1, hue: 0 }, strokes: [], stats: { items: 0 } });
+  }
+
+  const total = stages.reduce((n, s) => n + (s.kind === "fill" ? s.fills.length : (s.kind === "grade" ? 0 : s.strokes.length)), 0);
+  const strokeTotal = stages.reduce((n, s) => n + (s.kind === "fill" || s.kind === "grade" ? 0 : s.strokes.length), 0);
   const coverage = estimateCoverage(cut, stages);
   return {
     stages,

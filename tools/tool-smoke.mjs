@@ -68,7 +68,10 @@ console.log('metrics:', JSON.stringify({ coveragePct: copied.metrics && copied.m
 if (!copied.ok) throw new Error(copied.error);
 assertLossless(copied, 'copy');
 if (copied.computedBy !== 'host') throw new Error('computedBy 不是 host');
-if (!copied.paintLayers || copied.paintLayers.length !== 5) throw new Error('不是 5 层');
+if (!copied.paintLayers || copied.paintLayers.length < 14) throw new Error(`层数不够：${copied.paintLayers && copied.paintLayers.length}`);
+for (const role of ['base', 'line', 'shadow1', 'shadow2', 'highlight', 'sketch', 'lineColor', 'occlusion', 'lightblock', 'texture', 'iridescent', 'atmosphere', 'grade']) {
+  if (!copied.paintLayers.some((l) => l.role === role)) throw new Error(`缺 role：${role}`);
+}
 
 // 把工具产出的真实文档用宿主 rasterDoc 渲一张，检查 v3 层缓冲合成效果
 const { rasterDoc, encodePng } = await import('../pixels.js');
@@ -81,6 +84,12 @@ const viewed = await definition.execute({ action: 'view' });
 assertLossless(viewed, 'view');
 console.log('view:', viewed.ok, 'layers', viewed.layersSummary.length, 'preview', Boolean(viewed.preview));
 
+// 关层自检：至少返回每层 impact 与 06 覆盖率
+const checked = await definition.execute({ action: 'check' });
+assertLossless(checked, 'check');
+console.log('check:', checked.ok, 'layers', checked.layers.length, 'baseCoveragePct', checked.baseCoveragePct, 'warnings', checked.warnings.length);
+if (!checked.ok || !checked.layers.length) throw new Error('check 没返回层自检');
+
 // fix 应该识别出这是 paint 画布并拒绝描线补漏
 const fixed = await definition.execute({ action: 'fix' });
 console.log('fix:', fixed.ok, (fixed.error || '').slice(0, 40));
@@ -90,7 +99,7 @@ if (fixed.ok) throw new Error('fix 不该在 paint 画布上描线');
 const partial = await definition.execute({ action: 'copy', style: 'paint', paintStages: 'base,accent', maxStrokes: 1000 });
 assertLossless(partial, 'partial');
 console.log('paintStages=base,accent →', JSON.stringify(partial.paintLayers));
-if (!partial.paintLayers || partial.paintLayers.length !== 2) throw new Error('paintStages 没生效');
+if (!partial.paintLayers || !partial.paintLayers.some((l) => l.role === 'highlight') || partial.paintLayers.some((l) => l.role === 'line')) throw new Error('paintStages 没生效');
 
 // posterize 在面板路径下不再报「未知像素任务」：固定走宿主
 const post = await definition.execute({ action: 'posterize', colors: 6, maxFills: 200 });
@@ -126,6 +135,12 @@ await definition.execute({ action: 'draw', layer: lockId, points: [[80, 80], [90
 const lockAfter = (await definition.execute({ action: 'doc' })).layers.find((l) => l.id === lockId).strokes;
 console.log('lockAlpha:', lockBefore, '->', lockAfter);
 if (lockAfter !== lockBefore) throw new Error('lockAlpha 越画越界了');
+
+// v3 组显隐：隐藏 g_color 后该组层 visible 仍 true，但渲染应跳过；这里查组状态
+const groupOff = await definition.execute({ action: 'layer', layerOp: 'group', groupId: 'g_color', visible: false });
+if (!groupOff.ok || groupOff.groups.find((g) => g.id === 'g_color').visible !== false) throw new Error('组显隐没生效');
+await definition.execute({ action: 'layer', layerOp: 'group', groupId: 'g_color', visible: true });
+console.log('group ok:', groupOff.groups.length);
 
 dispose();
 process.exit(0);
