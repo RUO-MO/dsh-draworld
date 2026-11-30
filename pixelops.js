@@ -635,6 +635,34 @@ function splitFillParts(fills, cut) {
     .map((k) => ({ key: k, name: labels[k], fills: parts[k] }));
 }
 
+/** 二值形态学闭运算：把部件内部的小白洞（高光/反光）补上，大洞（背景）保留。 */
+function closeMask(mask, w, h, radius) {
+  let cur = mask;
+  for (let it = 0; it < radius; it += 1) {
+    const next = new Uint8Array(w * h);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const q = y * w + x;
+        if (cur[q] || (x > 0 && cur[q - 1]) || (x < w - 1 && cur[q + 1]) || (y > 0 && cur[q - w]) || (y < h - 1 && cur[q + w])) next[q] = 1;
+      }
+    }
+    cur = next;
+  }
+  for (let it = 0; it < radius; it += 1) {
+    const next = new Uint8Array(w * h);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const q = y * w + x;
+        if (!cur[q]) continue;
+        if (x === 0 || x === w - 1 || y === 0 || y === h - 1) continue;
+        if (cur[q - 1] && cur[q + 1] && cur[q - w] && cur[q + w]) next[q] = 1;
+      }
+    }
+    cur = next;
+  }
+  return cur;
+}
+
 /**
  * 部件级 underlay：先用 400 个色块把主体像素标成部件，再向未覆盖的缝隙做多源 BFS 生长，
  * 每个部件得到完整区域；区域里「色块没盖到」的像素按局部平均色补 underlay，
@@ -694,14 +722,18 @@ function buildPartUnderlays(parts, cut, bg, inset = 1.2) {
   const out = {};
   for (let pi = 0; pi < parts.length; pi += 1) {
     const part = parts[pi];
-    const mask = new Uint8Array(w * h);
+    const partMask = new Uint8Array(w * h);
     let refR = 0, refG = 0, refB = 0, refN = 0;
     for (let p = 0, i = 0; p < w * h; p += 1, i += 4) {
       if (label[p] !== pi) continue;
+      partMask[p] = 1;
       refR += data[i]; refG += data[i + 1]; refB += data[i + 2]; refN += 1;
-      if (!covered[p]) mask[p] = 1; // 只补色块没盖到的缝，别整块盖到别的部件上
     }
     if (refN === 0) continue;
+    // 闭运算补掉部件内部的小白洞（高光/反光），大洞（背景）保留
+    const closed = closeMask(partMask, w, h, part.key === "hand" ? 7 : 5);
+    const mask = new Uint8Array(w * h);
+    for (let p = 0; p < w * h; p += 1) if (closed[p] && !covered[p]) mask[p] = 1;
     const refAvg = [refR / refN, refG / refN, refB / refN];
     let underMaskArea = 0;
     for (let p = 0; p < w * h; p += 1) if (mask[p]) underMaskArea += 1;

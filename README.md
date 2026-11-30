@@ -265,7 +265,7 @@ node tools/replicate.mjs --ref 参考图.png --out 成品.png --target 0.95 --fo
 | 03 | 精线稿 `line` | 色阶边界短硬笔，ΔL/Δchroma 过线才描 | multiply |
 | 04 | 线稿上色 `lineColor` | 复用 03 线形、取原图局部色；`clipTo: role:line` + `lockAlpha` | normal |
 | 05 | 闭塞线 `occlusion` | tone map 比固有色暗 35+ 的窄缝，短笔 | multiply |
-| 06a–f | 固有色 `base` | 肤色连通域 + 位置拆 脸/头发/上装/下装/手/道具；每个部件只在「色块没盖到的缝」补 underlay，按部件平均色做色差再分配；大色块 fill + 覆盖率贪心 | normal |
+| 06a–f | 固有色 `base` | 肤色连通域 + 位置拆 脸/头发/上装/下装/手/道具；每个部件只补「色块没盖到的缝」，闭运算把小高光洞并进 underlay；按部件平均色做色差再分配；大色块 fill + 覆盖率贪心 | normal |
 | 07 | 一级暗部 `shadow1` | 按 tone map 拆 **浅/中/深 3 层**（−4/−13/−28 起），各自笔宽/笔压/透明度；结构张量方向场 | multiply |
 | 08 | 二级暗部 `shadow2` | 更深的明暗交界（tone<−8），小笔补 | multiply |
 | 09 | 铺光大关系 `lightblock` | 亮区（tone>8）宽笔、低透明度 | overlay |
@@ -343,6 +343,8 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.1.53**：06 高光补洞——对每个部件做二值闭运算（手 7px、其余 5px），把部件内部的小白洞（高光/反光）并进 underlay，大背景洞保留；06 覆盖 86.7% → **97.9%**，`meanColorDiff` 32.3 → **32.1**，`meanDeltaE` 保持 12.6，自检 0 警告。
+
 **0.1.52**：06 专项——部件级 underlay 改为只补「该部件色块没盖到的缝」，不再整块罩色；部件内按面积做色差再分配；自检 06 覆盖 63% → **86.7%**，`meanDeltaE` 13.1 → **12.6**，smoke 增加「6 个部件齐全 / 覆盖 ≥85 / 色差 ≤34」断言。PSD 已完成并冻结，不再排期。
 
 **0.1.51**：复刻内核二轮——06 改肤色连通域 + 主体启发式（脸/发/上装/下装/手/道具）+ 部件级缝隙 underlay（每部件只补自己的缝，按面积做色差再分配），06 自检覆盖从 63% 提到 86.7%；07 按 tone map 拆 3 个暗部层；笔迹加 `linkStrokes` 收笔/起笔衔接；`--target 0.95` 自动加笔数/缩 step 收敛；flat 判型/管线补测试并改用色阶连通域出块；10/12/13 标 `approx`（CLI 打 `~近似`）。工程：组 opacity 改整组 buffer 后乘一次；`export` 支持 SVG / 逐层 PNG / 分层 PSD；CLI 与 `/replicate` 补 `--target`/`--rounds`/`--rect`/`--formats`；`doc.json` 按层分文件（`layers/<id>.json`，哈希命中不重写）。
