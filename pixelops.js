@@ -417,6 +417,19 @@ function paintFlowPath(field, w, h, x, y, length, angle, count) {
   return pts;
 }
 
+/** 多边形整体向质心缩 inset 像素：给下面的线稿让出 1px 缝。 */
+function shrinkPolygon(points, inset) {
+  if (!(inset > 0)) return points;
+  const [cx, cy] = polygonCentroid(points);
+  return points.map((p) => {
+    const dx = p[0] - cx;
+    const dy = p[1] - cy;
+    const len = Math.hypot(dx, dy) || 1;
+    const k = Math.max(0, len - inset) / len;
+    return [cx + dx * k, cy + dy * k];
+  });
+}
+
 /** 从画布四边 flood-fill 出的「白背景」连通域；被火焰/人物切成几块的背景也都能整块剔掉。 */
 function whiteBackgroundMask(cut) {
   const { w, h, data } = cut;
@@ -484,6 +497,7 @@ function paintBaseFromBitmap(cut, rect, opts) {
   const initialFills = Math.max(8, Math.min(400, Math.round(Number(opts.baseFills) || 120)));
   const hardCap = Math.min(400, Math.max(initialFills, 400));
   const minArea = Math.max(8, Math.round(Number(opts.baseMinArea) || (w * h) / 6000));
+  const inset = Math.max(0, opts.inset === undefined ? 1.2 : (Number(opts.inset) || 0));
   const res = posterizeFills(cut.data, w, h, {
     colors: colorCount,
     minArea,
@@ -522,7 +536,7 @@ function paintBaseFromBitmap(cut, rect, opts) {
   const shift = (points) => points.map((p) => [Math.round(rect.x + p[0]), Math.round(rect.y + p[1])]);
   const fills = chosen.map((f) => ({
     color: f.color,
-    points: shift(f.points),
+    points: shift(shrinkPolygon(f.points, inset)),
     holes: [],
     area: f.area,
   }));

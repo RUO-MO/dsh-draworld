@@ -5,3 +5,5 @@ node_modules/
 Thumbs.db
 tools/.smoke-canvas/
 tools/lab-*
+tools/.migrate-canvas/
+tools/layer-preview.png

@@ -43,17 +43,67 @@ const BRUSH_IDS = [
 ];
 
 const DEFAULT_DOC = {
-  version: 2,
+  version: 3,
   width: 1024,
   height: 1024,
   background: "#ffffff",
   activeLayer: "l1",
   seq: 0,
+  groups: [],
   layers: [
-    { id: "l1", name: DEFAULT_LAYER_NAME, visible: true, opacity: 1, blend: "normal", strokes: [] },
+    { id: "l1", name: DEFAULT_LAYER_NAME, visible: true, opacity: 1, blend: "normal", role: "base", groupId: "g_color", strokes: [] },
   ],
   redo: [],
 };
+
+// ---- 图层栈（v3）：组 → role → 层；顺序常量是渲染与插入位置的唯一依据 ----
+const GROUP_ORDER = ["ref", "sketch", "lineart", "color", "final"];
+const ROLE_ORDER = {
+  sketch: ["sketch", "perspective"],
+  lineart: ["line", "lineColor", "occlusion"],
+  color: ["base", "shadow1", "shadow2", "lightblock"],
+  final: ["texture", "highlight", "iridescent", "atmosphere", "grade"],
+};
+const ROLES = ["ref", ...Object.values(ROLE_ORDER).flat()];
+const ROLE_GROUP = {
+  ref: "ref",
+  sketch: "sketch", perspective: "sketch",
+  line: "lineart", lineColor: "lineart", occlusion: "lineart",
+  base: "color", shadow1: "color", shadow2: "color", lightblock: "color",
+  texture: "final", highlight: "final", iridescent: "final", atmosphere: "final", grade: "final",
+};
+const ROLE_BLEND = {
+  line: "multiply", lineColor: "normal", occlusion: "multiply",
+  shadow1: "multiply", shadow2: "multiply", lightblock: "overlay",
+  highlight: "screen", iridescent: "linear-dodge", atmosphere: "overlay",
+};
+const BLEND_MODES = ["normal", "multiply", "screen", "overlay", "soft-light", "linear-dodge"];
+const ROLE_LABELS = {
+  sketch: "构图草稿", perspective: "透视辅助", line: "精线稿", lineColor: "线稿上色", occlusion: "闭塞线",
+  base: "固有色平铺", shadow1: "一级暗部", shadow2: "二级暗部", lightblock: "铺光大关系",
+  texture: "材质纹理", highlight: "高光", iridescent: "镭射反光", atmosphere: "氛围光效", grade: "调色调整",
+};
+const GROUP_LABELS = { ref: "参考", sketch: "草图", lineart: "线稿", color: "色稿", final: "成稿" };
+const LEGACY_ROLE = {
+  "铺底": "base", "固有色": "base", "色块": "base", "底稿": "base",
+  "塑形": "shadow1", "暗部": "shadow1",
+  "过渡": "shadow2", "闭塞": "shadow2",
+  "收边": "line", "线稿": "line", "粗线": "line",
+  "点睛": "highlight", "高光": "highlight",
+  "笔触": "base", "绘画": "base",
+};
+const roleOfName = (name) => LEGACY_ROLE[String(name || "").trim()] || null;
+const groupOfRole = (role) => ROLE_GROUP[role] || "color";
+const roleIndex = (role) => {
+  const group = groupOfRole(role);
+  const g = GROUP_ORDER.indexOf(group);
+  const r = (ROLE_ORDER[group] || []).indexOf(role);
+  return (g < 0 ? 99 : g) * 100 + (r < 0 ? 99 : r);
+};
+const blendOfRole = (role) => ROLE_BLEND[role] || "normal";
+// paint 五步 → v3 图层栈
+const PAINT_STAGE_ROLE = { base: "base", block: "shadow1", blend: "shadow2", edge: "line", accent: "highlight" };
+const PAINT_STAGE_NAME = { base: "固有色平铺", block: "一级暗部", blend: "二级暗部", edge: "精线稿", accent: "高光" };
 
 /** 压回 0~1，非数字按 1 处理。 */
 function clamp01(value) {
@@ -148,6 +198,21 @@ function migrateDoc(parsed = {}) {
     : DEFAULT_DOC.background;
 
   let counter = 0;
+  const rawGroups = Array.isArray(parsed.groups) ? parsed.groups : [];
+  const groups = GROUP_ORDER.map((kind) => {
+    const id = `g_${kind}`;
+    const found = rawGroups.find((g) => g && (g.id === id || g.kind === kind));
+    return {
+      id,
+      name: String((found && found.name) || GROUP_LABELS[kind]),
+      kind,
+      visible: !found || found.visible !== false,
+      locked: Boolean(found && found.locked === true),
+      opacity: found ? clamp01(found.opacity) : 1,
+      collapsed: Boolean(found && found.collapsed === true),
+      color: found && typeof found.color === "string" ? found.color : "#8aa0b8",
+    };
+  });
   const normalizeLayer = (layer, index) => {
     const strokes = Array.isArray(layer.strokes) ? layer.strokes : [];
     for (const s of strokes) {
@@ -159,15 +224,34 @@ function migrateDoc(parsed = {}) {
       }
       if (!s.id) s.id = `s${s.seq}`;
     }
+    const hasImage = layer.image && typeof layer.image.file === "string";
+    const namedRole = roleOfName(layer.name);
+    const role = ROLES.includes(layer.role)
+      ? layer.role
+      : (hasImage ? "ref" : (namedRole || "base"));
+    const groupId = groups.some((g) => g.id === layer.groupId)
+      ? layer.groupId
+      : `g_${groupOfRole(role)}`;
+    // 旧文档的 paint 层按名字映射 role 时，normal 换成该 role 的默认混合模式
+    const blend = BLEND_MODES.includes(layer.blend) && !(namedRole && layer.blend === "normal" && !ROLES.includes(layer.role))
+      ? layer.blend
+      : blendOfRole(role);
+    const hueNum = Number(layer.hue);
     return {
       id: String(layer.id || `l${index + 1}`),
       name: String(layer.name || `图层 ${index + 1}`),
+      role,
+      groupId,
       visible: layer.visible !== false,
       opacity: clamp01(layer.opacity),
-      blend: layer.blend === "multiply" ? "multiply" : "normal",
+      blend,
+      clipTo: typeof layer.clipTo === "string" && layer.clipTo ? layer.clipTo : null,
+      lockAlpha: layer.lockAlpha === true,
+      hue: Number.isFinite(hueNum) ? Math.max(-180, Math.min(180, Math.round(hueNum))) : 0,
+      locked: layer.locked === true,
       strokes,
       // 图片层：file 相对缓存目录（images/xxx.png），x/y/w/h 是它在画布上的落位
-      image: layer.image && typeof layer.image.file === "string"
+      image: hasImage
         ? {
           file: String(layer.image.file).slice(0, 200),
           x: Number(layer.image.x) || 0,
@@ -182,7 +266,11 @@ function migrateDoc(parsed = {}) {
   const rawLayers = Array.isArray(parsed.layers) && parsed.layers.length > 0
     ? parsed.layers
     : [{ id: "l1", name: DEFAULT_LAYER_NAME, strokes: Array.isArray(parsed.strokes) ? parsed.strokes : [] }];
-  const layers = rawLayers.map(normalizeLayer);
+  // 按 GROUP_ORDER → ROLE_ORDER 归位；旧文档靠层名映射 role
+  const layers = rawLayers
+    .map(normalizeLayer)
+    .sort((a, b) => roleIndex(a.role) - roleIndex(b.role));
+  if (layers.length === 0) layers.push(normalizeLayer({ id: "l1", name: DEFAULT_LAYER_NAME }, 0));
 
   const redo = Array.isArray(parsed.redo)
     ? parsed.redo.filter((entry) => entry && entry.stroke).slice(-200)
@@ -210,12 +298,13 @@ function migrateDoc(parsed = {}) {
   }
 
   return {
-    version: 2,
+    version: 3,
     width,
     height,
     background,
     activeLayer: layers.some((l) => l.id === parsed.activeLayer) ? parsed.activeLayer : layers[layers.length - 1].id,
     seq: counter,
+    groups,
     layers,
     redo,
     selection,
@@ -243,8 +332,10 @@ const PROTOCOL = `你可以用 \`paint_canvas\` 在界面里的一块真画布�
 4. 每画几笔用 \`action=view\` 看一眼渲染结果（返回 PNG 路径、每层的包围盒与覆盖率），不要假设画对了。
    要贴脸看细节就带 \`rect=[x,y,w,h]\` 与 \`zoom=2~4\`；只看某一层就带 \`layer="线稿"\`。
 5. 画错用 \`action=undo\` 撤掉最近一笔，撤多了用 \`action=redo\` 回来；要整幅重来才用 \`action=clear\`。
-6. 图层不只是画布边界：\`action=layer layerOp=add name="上色"\` 建层，\`layerOp=set\` 改名字/显隐/\`layerOpacity\`/\`blend\`/\`locked\`，
-   \`layerOp=select\` 切成当前层，\`layerOp=list\` 看全部（含每层的图片信息和笔迹数）。
+6. 图层不只是画布边界：\`action=layer layerOp=add name="上色"\` 建层，\`layerOp=set\` 改名字/显隐/\`layerOpacity\`/\`blend\`/\`locked\`/\`role\`/\`clipTo\`/\`lockAlpha\`/\`hue\`，
+   \`layerOp=select\` 切成当前层，\`layerOp=list\` 看全部（含每层的 role、blend、图片信息和笔迹数）。
+   **一次只画一层**；v3 图层栈由 role 决定 z 高度与默认混合模式：line/shadow1/shadow2=multiply，highlight=screen，lightblock/atmosphere=overlay，iridescent=linear-dodge，其余 normal。
+   不要再自己算"先画哪层"——建层时给 \`role\`，位置会自动插对。\`clipTo\` 指向显式层 id（跨组也成立），\`lockAlpha=true\` 锁透明像素，\`hue\` 只转本层色相。
    想让某层淡一点就 \`layerOpacity=0.4\`，想做叠加效果就 \`blend=multiply\`；把参考图那一层 \`locked=true\` 就盖不上去也擦不掉。
 7. 图片当底稿：\`action=import path="D:\\\\ref\\\\pose.png"\` 会把图存进缓存目录的 images/ 并压成**最底层**（图层 1），
    默认 contain（整张居中放进画布）；之后正常 draw 就是描图。导入后图层里带 \`image\` 字段。
@@ -252,7 +343,7 @@ const PROTOCOL = `你可以用 \`paint_canvas\` 在界面里的一块真画布�
 
 **最省事的复刻就两条命令**（不需要自己估坐标、算配色、找缺口）：
 - \`action=copy style=anime\`（或 lineart / flat / paint）：自动抽轮廓、按区域配主色、建「色块 / 线稿」两层，描线默认走三次贝塞尔拟合（长弧一条曲线走完，比磨圆更像手画），每根线按量出来的原线宽落笔，并顺带跑一次 compare，直接给出覆盖率；要粗细分层加 \`splitLines=true\`；
-  \`style=paint\` 是另一条路（0.1.43 起是**画师五步**，不是网格点彩）：① 铺底——k-means 并成 8 档大色，120 块**大色块 fill** 起铺（不足 95% 覆盖按面积补到 400 块，四边连通的白背景整块剔除）；② 塑形——沿 **RGB 结构张量**方向场铺中大笔，顺形体走向、跨 2~4 格、宽而半透明、带起收笔压感；③ 过渡——只在明暗交界补中间色，冷暖两色从原图采；④ 收边——色阶边界落短硬笔，ΔL 或色度过线才描；⑤ 点睛——最亮的几个点落小高光。默认建「铺底/塑形/过渡/收边/点睛」**5 层**，可单独显隐、单独重跑（重跑前自动 snapshot）；总笔数默认 2000，按 50/25/20/5 分给五步，要的是笔法而不是几千笔的马赛克。\`paintStages="base,edge"\` 只跑其中几步；\`paintColors\` / \`paintBlocks\` 调铺底色区，\`paintStep\` 调笔距（默认 10）。paint 固定走宿主侧引擎（有面板也一样），回报里 \`computedBy\` 写 host，\`paintStats\` 有估算覆盖率/场强/丢弃色块数。fix 的墨迹补漏不适用于彩稿。
+  \`style=paint\` 是另一条路（0.1.43 起是**画师五步**，不是网格点彩）：① 铺底——k-means 并成 8 档大色，120 块**大色块 fill** 起铺（不足 95% 覆盖按面积补到 400 块，四边连通的白背景整块剔除）；② 塑形——沿 **RGB 结构张量**方向场铺中大笔，顺形体走向、跨 2~4 格、宽而半透明、带起收笔压感；③ 过渡——只在明暗交界补中间色，冷暖两色从原图采；④ 收边——色阶边界落短硬笔，ΔL 或色度过线才描；⑤ 点睛——最亮的几个点落小高光。默认建「固有色平铺(base) / 一级暗部(shadow1·multiply) / 二级暗部(shadow2·multiply) / 精线稿(line·multiply) / 高光(highlight·screen)」**5 层**，可单独显隐、单独重跑（重跑前自动 snapshot）；总笔数默认 2000，按 50/25/20/5 分给五步，要的是笔法而不是几千笔的马赛克。\`paintStages="base,edge"\` 只跑其中几步；\`paintColors\` / \`paintBlocks\` 调铺底色区，\`paintStep\` 调笔距（默认 10）。paint 固定走宿主侧引擎（有面板也一样），回报里 \`computedBy\` 写 host，\`paintStats\` 有估算覆盖率/场强/丢弃色块数。fix 的墨迹补漏不适用于彩稿。
 - \`action=fix target=90 maxRounds=3\`：只看最漏的几块自动补描，到达标或没得补就停，返回每轮数字；落在色块洞里（高光）的缺口会跳过，不会把高光涂掉。
 - \`action=fill x=… y=…\`：点一片区域就按 palette 填色（边界来自已有笔迹，也能手动给 color），不用一笔笔涂；区域里的洞（高光、瞳孔）会按轮廓嵌套挖掉不涂；
 - \`action=select rect=[x,y,w,h]\` 或 \`points=[[x,y]…]\`（套索）把落笔限制在选区里，\`clearSelection=true\` 取消；
@@ -569,9 +660,15 @@ class Document {
     const layer = {
       id: `l${stamp}${rand}`,
       name: String(input.name || "").trim().slice(0, 40) || "图片 1",
+      role: "ref",
+      groupId: "g_ref",
       visible: true,
       opacity: clamp01(input.opacity),
       blend: "normal",
+      clipTo: null,
+      lockAlpha: false,
+      hue: 0,
+      locked: false,
       strokes: [],
       image: { file: path.posix.join("images", fileName), x, y, w, h },
     };
@@ -584,16 +681,35 @@ class Document {
     };
   }
 
-  addLayer(name) {
+  /** 按 GROUP_ORDER → ROLE_ORDER 找插入位置，保证新层落在它该在的 z 高度。 */
+  insertOrdered(layer) {
+    const idx = this.doc.layers.findIndex((l) => roleIndex(l.role) > roleIndex(layer.role));
+    if (idx < 0) this.doc.layers.push(layer);
+    else this.doc.layers.splice(idx, 0, layer);
+  }
+
+  addLayer(name, opts = {}) {
+    const role = ROLES.includes(opts.role) ? opts.role : (roleOfName(name) || "base");
+    const groupId = (this.doc.groups || []).some((g) => g.id === opts.groupId)
+      ? opts.groupId
+      : `g_${groupOfRole(role)}`;
+    const blend = BLEND_MODES.includes(opts.blend) ? opts.blend : blendOfRole(role);
+    const hueNum = Number(opts.hue);
     const layer = {
       id: `l${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`,
-      name: String(name || `图层 ${this.doc.layers.length + 1}`).trim().slice(0, 40) || `图层 ${this.doc.layers.length + 1}`,
+      name: String(name || ROLE_LABELS[role] || `图层 ${this.doc.layers.length + 1}`).trim().slice(0, 40) || `图层 ${this.doc.layers.length + 1}`,
+      role,
+      groupId,
       visible: true,
-      opacity: 1,
-      blend: "normal",
+      opacity: opts.opacity === undefined ? 1 : clamp01(opts.opacity),
+      blend,
+      clipTo: typeof opts.clipTo === "string" && opts.clipTo ? opts.clipTo : null,
+      lockAlpha: opts.lockAlpha === true,
+      hue: Number.isFinite(hueNum) ? Math.max(-180, Math.min(180, Math.round(hueNum))) : 0,
+      locked: opts.locked === true,
       strokes: [],
     };
-    this.doc.layers.push(layer);
+    this.insertOrdered(layer);
     this.doc.activeLayer = layer.id;
     this.bump();
     return layer;
@@ -605,8 +721,22 @@ class Document {
     if (typeof patch.name === "string" && patch.name.trim()) layer.name = patch.name.trim().slice(0, 40);
     if (patch.visible !== undefined) layer.visible = patch.visible !== false;
     if (patch.opacity !== undefined) layer.opacity = clamp01(patch.opacity);
-    if (patch.blend !== undefined) layer.blend = patch.blend === "multiply" ? "multiply" : "normal";
+    if (patch.blend !== undefined) layer.blend = BLEND_MODES.includes(patch.blend) ? patch.blend : "normal";
     if (patch.locked !== undefined) layer.locked = patch.locked === true;
+    if (patch.role !== undefined && ROLES.includes(patch.role)) {
+      layer.role = patch.role;
+      layer.groupId = `g_${groupOfRole(patch.role)}`;
+      // reorder after role change
+      this.doc.layers = this.doc.layers.filter((l) => l !== layer);
+      this.insertOrdered(layer);
+    }
+    if (patch.groupId !== undefined && (this.doc.groups || []).some((g) => g.id === patch.groupId)) layer.groupId = patch.groupId;
+    if (patch.clipTo !== undefined) layer.clipTo = typeof patch.clipTo === "string" && patch.clipTo ? patch.clipTo : null;
+    if (patch.lockAlpha !== undefined) layer.lockAlpha = patch.lockAlpha === true;
+    if (patch.hue !== undefined) {
+      const hueNum = Number(patch.hue);
+      layer.hue = Number.isFinite(hueNum) ? Math.max(-180, Math.min(180, Math.round(hueNum))) : 0;
+    }
     if (patch.active === true) this.doc.activeLayer = layer.id;
     this.bump();
     return layer;
@@ -625,11 +755,24 @@ class Document {
   append(strokes, layerRef) {
     const layer = layerRef ? this.ensureLayer(layerRef) : this.active();
     if (layer.locked === true) throw new Error(`图层「${layer.name}」被锁定，画不上去；要动它先 action=layer layerOp=set locked=false`);
+    // 锁定透明像素：裁剪基线 = 落笔前的层内容（不能用落笔后的 alpha，会自举扩张）
+    const baseline = layer.lockAlpha === true ? layer.strokes.slice() : null;
+    if (baseline && baseline.length === 0 && strokes.length > 0) {
+      throw new Error(`图层「${layer.name}」锁定了透明像素但本来就没有内容：先关掉 lockAlpha，铺一层底色再锁`);
+    }
     const sel = this.doc.selection || null;
     let added = 0;
     for (const s of strokes) {
       // 有选区就只保留框内的点，一笔越界会被切成几段
-      const parts = sel && s.mode !== "fill" ? clipPoints(s.points || [], sel) : [s.points];
+      let parts = sel && s.mode !== "fill" ? clipPoints(s.points || [], sel) : [s.points];
+      if (baseline) {
+        if (s.mode === "fill") {
+          const solid = (s.points || []).every((p) => pointInBaseline(baseline, Number(p[0]), Number(p[1])));
+          parts = solid ? parts : [];
+        } else {
+          parts = parts.flatMap((points) => clipToBaseline(points || [], baseline));
+        }
+      }
       for (const points of parts) {
         if (!points || points.length < 2) continue;
         this.doc.seq += 1;
@@ -782,22 +925,39 @@ class Document {
     const colors = new Set();
     let strokes = 0;
     let points = 0;
+    const groups = (this.doc.groups || []).map((g) => ({
+      id: g.id,
+      name: g.name,
+      kind: g.kind,
+      visible: g.visible !== false,
+      locked: g.locked === true,
+      opacity: g.opacity === undefined ? 1 : g.opacity,
+      collapsed: g.collapsed === true,
+    }));
     const layers = this.doc.layers.map((l) => {
       strokes += l.strokes.length;
       points += l.strokes.reduce((n, s) => n + (s.points ? s.points.length : 0), 0);
       for (const s of l.strokes) colors.add(s.color);
+      const ready = l.strokes.length > 0 || Boolean(l.image);
       return {
         id: l.id,
         name: l.name,
-        visible: l.visible,
+        role: l.role || "base",
+        groupId: l.groupId || null,
+        visible: l.visible !== false,
         opacity: l.opacity,
-        blend: l.blend,
+        blend: l.blend || "normal",
+        clipTo: l.clipTo || null,
+        lockAlpha: l.lockAlpha === true,
+        hue: l.hue || 0,
         locked: l.locked === true,
+        ready,
         strokes: l.strokes.length,
         image: l.image ? { file: l.image.file, x: l.image.x, y: l.image.y, w: l.image.w, h: l.image.h } : null,
       };
     });
     return {
+      version: this.doc.version || 3,
       width: this.doc.width,
       height: this.doc.height,
       background: this.doc.background,
@@ -807,6 +967,7 @@ class Document {
       points,
       colors: [...colors].slice(0, 12),
       bounds: this.bounds(),
+      groups,
       layers,
       selection: this.doc.selection || null,
       redo: (this.doc.redo || []).length,
@@ -1019,6 +1180,53 @@ function pointInPoly(x, y, pts) {
   return inside;
 }
 
+/** 点在一条笔迹的几何范围内（锁定透明像素时的近似裁剪）。 */
+function pointInStrokeGeometry(stroke, x, y) {
+  if (!Array.isArray(stroke.points) || stroke.points.length === 0) return false;
+  if (stroke.mode === "fill") {
+    if (!pointInPoly(x, y, stroke.points)) return false;
+    for (const hole of stroke.holes || []) if (pointInPoly(x, y, hole)) return false;
+    return true;
+  }
+  const r = Math.max(1, (Number(stroke.size) || 8) / 2) + 1;
+  const pts = stroke.points;
+  if (pts.length === 1) return Math.hypot(x - pts[0][0], y - pts[0][1]) <= r;
+  for (let i = 1; i < pts.length; i += 1) {
+    const ax = Number(pts[i - 1][0]);
+    const ay = Number(pts[i - 1][1]);
+    const bx = Number(pts[i][0]);
+    const by = Number(pts[i][1]);
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / len2)) : 0;
+    if (Math.hypot(x - (ax + dx * t), y - (ay + dy * t)) <= r) return true;
+  }
+  return false;
+}
+
+function pointInBaseline(baseline, x, y) {
+  for (const stroke of baseline) if (pointInStrokeGeometry(stroke, x, y)) return true;
+  return false;
+}
+
+/** 把点序列裁成「落在基线笔迹里」的连续段。 */
+function clipToBaseline(points, baseline) {
+  const runs = [];
+  let cur = [];
+  for (const p of points) {
+    const x = Number(p[0]);
+    const y = Number(p[1]);
+    if (pointInBaseline(baseline, x, y)) cur.push(p);
+    else {
+      if (cur.length >= 2) runs.push(cur);
+      cur = [];
+    }
+  }
+  if (cur.length >= 2) runs.push(cur);
+  return runs;
+}
+
 /** 这点是不是落在某块色块挖的洞里（洞是参考图的高光，不该往上涂）。 */
 function inFillHole(doc, x, y) {
   for (const layer of doc.layers || []) {
@@ -1089,10 +1297,15 @@ function layerDetails(docx) {
     layers.push({
       id: layer.id,
       name: layer.name,
+      role: layer.role || "base",
+      groupId: layer.groupId || null,
       kind: layer.image ? "image" : "draw",
       visible: layer.visible !== false,
       opacity: layer.opacity === undefined ? 1 : layer.opacity,
       blend: layer.blend || "normal",
+      clipTo: layer.clipTo || null,
+      lockAlpha: layer.lockAlpha === true,
+      hue: layer.hue || 0,
       locked: layer.locked === true,
       strokes: (layer.strokes || []).length,
       bbox: has ? { x: Math.round(minX), y: Math.round(minY), w: Math.round(maxX - minX), h: Math.round(maxY - minY) } : null,
@@ -2210,8 +2423,8 @@ export function apply(ctx, config = {}) {
         },
         layerOp: {
           type: "string",
-          enum: ["list", "add", "select", "set", "remove"],
-          description: "layer: list 列图层（默认）；add 新建；select 设为当前；set 改属性；remove 删掉。",
+          enum: ["list", "add", "select", "set", "remove", "group"],
+          description: "layer: list 列图层（默认）；add 新建；select 设为当前；set 改属性；remove 删掉；group 改组（配合 groupId/visible/layerOpacity/name）。",
         },
         name: {
           type: "string",
@@ -2224,9 +2437,19 @@ export function apply(ctx, config = {}) {
         },
         blend: {
           type: "string",
-          enum: ["normal", "multiply"],
-          description: "layer.set：混合模式，multiply 是正片叠底。",
+          enum: BLEND_MODES,
+          description: "layer.set / layer.add：混合模式 normal / multiply / screen / overlay / soft-light / linear-dodge。按 role 有默认值（shadow1/2、line=multiply、highlight=screen）。",
         },
+        role: {
+          type: "string",
+          enum: ROLES,
+          description: "layer.add / set：图层语义（v3 图层栈）。决定插入高度与默认混合模式；不填按层名猜。",
+        },
+        groupId: { type: "string", description: "layer.add / set：归到哪个组（g_ref/g_sketch/g_lineart/g_color/g_final），不填按 role。" },
+        clipTo: { type: "string", description: "layer.set：剪贴到哪个层 id（显式 id，跨组也成立）；渲染时用目标层 alpha 做掩码。" },
+        lockAlpha: { type: "boolean", description: "layer.set：锁定透明像素（落笔不超出本层已有 alpha；追加笔迹时按基线裁剪）。" },
+        hue: { type: "number", description: "layer.set：该层色相偏移 -180~180 度，只影响这一层。" },
+        collapsed: { type: "boolean", description: "layer group：组是否折叠显示。" },
         path: {
           type: "string",
           description: "import: 本机图片的绝对路径（PNG/JPEG/WebP/GIF）。",
@@ -2303,7 +2526,7 @@ export function apply(ctx, config = {}) {
         style: {
           type: "string",
           enum: ["lineart", "flat", "anime", "paint"],
-          description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（默认）；paint 五步复刻——铺底（大色块 fill）→ 塑形（结构张量方向场的大笔触）→ 过渡（明暗交界补中间色）→ 收边（色阶边界短线）→ 点睛（小高光），默认建「铺底/塑形/过渡/收边/点睛」5 层；只在宿主侧算，有面板也一样。",
+          description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（默认）；paint 五步复刻——固有色（大色块 fill）→ 一级暗部（结构张量方向场的大笔触·multiply）→ 二级暗部（明暗交界·multiply）→ 精线稿（色阶边界·multiply）→ 高光（screen），默认建 5 层，role 会自动排对 z 序；只在宿主侧算，有面板也一样。",
         },
         paintStep: { type: "number", description: "copy style=paint: 取样与笔距的基准（像素），默认 10。越小笔触越密，但塑形/过渡层会多。" },
         maxStrokes: { type: "number", description: "copy style=paint: 总笔数上限，默认 2000。预算真按它分：塑形 50% / 过渡 25% / 收边 20% / 点睛 5%，改大就是真变多（不再有 200 的硬顶）。" },
@@ -2461,8 +2684,17 @@ export function apply(ctx, config = {}) {
               return { ok: true, revision: docs.revision, active: docs.doc.activeLayer, layers: docs.summary().layers };
             }
             if (op === "add") {
-              const layer = docs.addLayer(args.name);
-              return { ok: true, revision: docs.revision, layer: { id: layer.id, name: layer.name }, layers: docs.summary().layers };
+              const layer = docs.addLayer(args.name, {
+                role: args.role,
+                groupId: args.groupId,
+                blend: args.blend,
+                clipTo: args.clipTo,
+                lockAlpha: args.lockAlpha,
+                hue: args.hue,
+                opacity: args.layerOpacity,
+                locked: args.locked,
+              });
+              return { ok: true, revision: docs.revision, layer: { id: layer.id, name: layer.name, role: layer.role, blend: layer.blend }, layers: docs.summary().layers };
             }
             if (op === "select") {
               const layer = docs.layer(target);
@@ -2478,6 +2710,11 @@ export function apply(ctx, config = {}) {
               if (args.layerOpacity !== undefined) patch.opacity = args.layerOpacity;
               if (args.blend !== undefined) patch.blend = args.blend;
               if (args.locked !== undefined) patch.locked = args.locked === true;
+              if (args.role !== undefined) patch.role = args.role;
+              if (args.groupId !== undefined) patch.groupId = args.groupId;
+              if (args.clipTo !== undefined) patch.clipTo = args.clipTo;
+              if (args.lockAlpha !== undefined) patch.lockAlpha = args.lockAlpha === true;
+              if (args.hue !== undefined) patch.hue = args.hue;
               const layer = docs.updateLayer(target, patch);
               return {
                 ok: true,
@@ -2485,13 +2722,29 @@ export function apply(ctx, config = {}) {
                 layer: {
                   id: layer.id,
                   name: layer.name,
+                  role: layer.role,
+                  groupId: layer.groupId,
                   visible: layer.visible,
                   opacity: layer.opacity,
                   blend: layer.blend,
+                  clipTo: layer.clipTo,
+                  lockAlpha: layer.lockAlpha,
+                  hue: layer.hue,
                   locked: layer.locked === true,
                 },
                 layers: docs.summary().layers,
               };
+            }
+            if (op === "group") {
+              const want = args.groupId || args.id || args.layer;
+              const group = (docs.doc.groups || []).find((g) => g.id === want || g.kind === want);
+              if (!group) throw new Error(`没有这个组：${want}`);
+              if (args.visible !== undefined) group.visible = args.visible !== false;
+              if (args.layerOpacity !== undefined) group.opacity = clamp01(args.layerOpacity);
+              if (typeof args.name === "string" && args.name.trim()) group.name = args.name.trim().slice(0, 40);
+              if (args.collapsed !== undefined) group.collapsed = args.collapsed === true;
+              docs.bump();
+              return { ok: true, revision: docs.revision, groups: docs.summary().groups, layers: docs.summary().layers };
             }
             if (op === "remove") {
               const removed = docs.removeLayer(target);
@@ -2788,41 +3041,45 @@ export function apply(ctx, config = {}) {
               if (found && !found.locked && !found.image && (found.strokes || []).length === 0) return found;
               return docs.addLayer(want || undefined);
             };
-            // paint 的五步层是可重跑的：同名层先清空再落，避免越重跑越厚、出现一串同名层
-            const pickStageLayer = (name) => {
-              const want = String(name || "").trim();
-              const found = want ? docs.layer(want) : null;
-              if (found && !found.locked && !found.image) {
+            // paint 五步 → v3 图层栈：按 role 找/建层，blend 由 role 决定；重跑先 snapshot 再清空
+            const hasLine = Array.isArray(job.paintStages) && job.paintStages.some((s) => s.key === "edge");
+            const pickStageLayer = (stage) => {
+              const role = PAINT_STAGE_ROLE[stage.key] || "base";
+              const want = PAINT_STAGE_NAME[stage.key] || stage.name || "图层";
+              const legacy = [stage.name, "铺底", "塑形", "过渡", "收边", "点睛"].filter(Boolean);
+              const found = docs.doc.layers.find((l) => !l.image && !l.locked && l.role === role && (l.name === want || legacy.includes(l.name)));
+              if (found) {
                 if ((found.strokes || []).length > 0) {
-                  // 重跑会覆盖这层：先留一版快照，手画的部分还能 restore 回来
                   docs.snapshot(`重跑 ${want}`);
                   docs.clear(found.id);
                 }
+                docs.updateLayer(found.id, { role, name: want, blend: blendOfRole(role) });
                 return found;
               }
-              return docs.addLayer(want || undefined);
+              return docs.addLayer(want, { role, blend: blendOfRole(role) });
             };
-            // ① 五步管线：铺底 → 塑形 → 过渡 → 收边 → 点睛，一步一层（按次序落层，后面的盖在前面上）
+            // ① 五步管线：固有色 → 一级暗部 → 二级暗部 → 精线稿 → 高光（layer.role 决定 z 高度）
             if (isPaint && Array.isArray(job.paintStages)) {
               for (const stage of job.paintStages) {
+                const role = PAINT_STAGE_ROLE[stage.key] || "base";
                 if (stage.kind === "fill") {
                   if (!Array.isArray(stage.fills) || stage.fills.length === 0) continue;
-                  const layer = pickStageLayer(stage.name);
+                  const layer = pickStageLayer(stage);
                   await appendInChunks(
                     stage.fills.map((f) => ({ mode: "fill", color: f.color, size: 1, opacity: 1, points: f.points, holes: f.holes || [] })),
                     layer.id,
                   );
-                  // 同色 2px 描边：把相邻色阶之间 1~2px 的白缝压掉
-                  if (Array.isArray(stage.outlines) && stage.outlines.length > 0) {
+                  // 有线稿时铺底不再加同色描边（会盖住下面的线）；没有线才用它堵缝
+                  if (!hasLine && Array.isArray(stage.outlines) && stage.outlines.length > 0) {
                     await appendInChunks(
                       stage.outlines.map((o) => ({ mode: "brush", color: o.color, size: o.size, opacity: o.opacity, brush: "hard", points: o.points })),
                       layer.id,
                     );
                   }
-                  created.push({ name: layer.name, kind: "fill", items: stage.fills.length, outlines: stage.outlines ? stage.outlines.length : 0, stage: stage.key });
+                  created.push({ name: layer.name, role, kind: "fill", items: stage.fills.length, outlines: hasLine ? 0 : (stage.outlines ? stage.outlines.length : 0), stage: stage.key });
                 } else {
                   if (!Array.isArray(stage.strokes) || stage.strokes.length === 0) continue;
-                  const layer = pickStageLayer(stage.name);
+                  const layer = pickStageLayer(stage);
                   const brush = BRUSH_IDS.includes(stage.brush) ? stage.brush : "round";
                   await appendInChunks(
                     stage.strokes.map((s) => ({
@@ -2837,7 +3094,7 @@ export function apply(ctx, config = {}) {
                     })),
                     layer.id,
                   );
-                  created.push({ name: layer.name, kind: "paint", items: stage.strokes.length, stage: stage.key });
+                  created.push({ name: layer.name, role, blend: blendOfRole(role), kind: "paint", items: stage.strokes.length, stage: stage.key });
                 }
               }
             } else if (isPaint && Array.isArray(job.paint) && job.paint.length > 0) {
@@ -2997,7 +3254,7 @@ export function apply(ctx, config = {}) {
           case "fix": {
             // paint 五步画布的「缺口」是彩稿覆盖/色差，不是墨迹漏描；
             // 用 trace 往 5 层里补黑线只会画脏，直接让调用方去重跑对应层。
-            if (args.layer === undefined && docs.layer("铺底")) {
+            if (args.layer === undefined && docs.doc.layers.some((l) => ["固有色平铺", "一级暗部", "二级暗部", "精线稿", "高光"].includes(l.name))) {
               return {
                 ok: false,
                 revision: docs.revision,

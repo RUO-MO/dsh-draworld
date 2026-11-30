@@ -35,9 +35,12 @@ const toStrokes = (stage) => {
   }
   return stage.strokes.map((s) => ({ mode: 'brush', color: s.color, size: s.size, opacity: s.opacity, points: s.points }));
 };
+const PAINT_ROLE = { base: 'base', block: 'shadow1', blend: 'shadow2', edge: 'line', accent: 'highlight' };
+const PAINT_BLEND = { base: 'normal', block: 'multiply', blend: 'multiply', edge: 'multiply', accent: 'screen' };
 for (const stage of out.paintStages) {
   const strokes = toStrokes(stage);
-  layers.push({ id: stage.key, name: stage.name, visible: true, opacity: 1, blend: 'normal', strokes });
+  const role = PAINT_ROLE[stage.key] || 'base';
+  layers.push({ id: stage.key, name: stage.name, role, groupId: role === 'line' ? 'g_lineart' : 'g_color', blend: PAINT_BLEND[stage.key] || 'normal', visible: true, opacity: 1, strokes });
   const surf = await rasterDoc({ width, height, layers: [{ ...layers[layers.length - 1] }] }, { resolve, withImages: false });
   const name = `tools/lab-${stage.key}.png`;
   fs.writeFileSync(name, encodePng(surf.data, surf.w, surf.h));

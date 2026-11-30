@@ -110,6 +110,10 @@ window.__ModuleLoader__.load({
         opacity: '不透明度',
         blendNormal: '正常',
         blendMultiply: '正片叠底',
+        blendScreen: '滤色',
+        blendOverlay: '叠加',
+        blendSoftLight: '柔光',
+        blendLinearDodge: '线性减淡',
         toolBrush: '笔',
         toolEraser: '擦',
         toolLine: '线',
@@ -259,6 +263,10 @@ window.__ModuleLoader__.load({
         opacity: 'Opacity',
         blendNormal: 'Normal',
         blendMultiply: 'Multiply',
+        blendScreen: 'Screen',
+        blendOverlay: 'Overlay',
+        blendSoftLight: 'Soft light',
+        blendLinearDodge: 'Linear dodge',
         toolBrush: 'Brush',
         toolEraser: 'Erase',
         toolLine: 'Line',
@@ -920,19 +928,29 @@ window.__ModuleLoader__.load({
       g.restore();
     }
 
-    /** 图层合成用的离屏画布，尺寸变了再重建，避免每帧分配。 */
-    let scratch = null;
-    let scratchW = 0;
-    let scratchH = 0;
-    const scratchOf = (w, hgt) => {
-      if (!scratch) scratch = document.createElement('canvas');
-      if (scratchW !== w || scratchH !== hgt) {
-        scratch.width = w;
-        scratch.height = hgt;
-        scratchW = w;
-        scratchH = hgt;
+    /** 图层合成用的离屏画布池：按 key 复用，层 buffer / clip mask / hue 各用各的。 */
+    const scratchPool = new Map();
+    const scratchOf = (w, hgt, key = 'default') => {
+      let c = scratchPool.get(key);
+      if (!c) {
+        c = document.createElement('canvas');
+        scratchPool.set(key, c);
       }
-      return scratch;
+      if (c.width !== w || c.height !== hgt) {
+        c.width = w;
+        c.height = hgt;
+      }
+      return c;
+    };
+    const clearCanvas = (c) => {
+      const x = c.getContext('2d');
+      x.save();
+      x.setTransform(1, 0, 0, 1, 0, 0);
+      x.globalAlpha = 1;
+      x.globalCompositeOperation = 'source-over';
+      x.filter = 'none';
+      x.clearRect(0, 0, c.width, c.height);
+      x.restore();
     };
 
     const layersOf = (doc) => {
@@ -993,13 +1011,14 @@ window.__ModuleLoader__.load({
       ctx.drawImage(img, Number(meta.x) || 0, Number(meta.y) || 0, w, h);
     }
 
-    /** 把文档画到画布：逐层合成，支持显隐、不透明度、正片叠底；withBackground=false 得到透明底。 */
+    /** 把文档画到画布：v3 层缓冲合成（blend / clipTo / hue / 组显隐）。 */
     function renderDoc(canvas, doc, opts = {}) {
       if (!canvas || !doc) return;
       const w = doc.width || 1024;
       const hgt = doc.height || 1024;
       if (canvas.width !== w) canvas.width = w;
-      if (canvas.height !== hgt) canvas.height = hgt;      const g = canvas.getContext('2d');
+      if (canvas.height !== hgt) canvas.height = hgt;
+      const g = canvas.getContext('2d');
       g.save();
       g.globalCompositeOperation = 'source-over';
       g.globalAlpha = 1;
@@ -1010,40 +1029,87 @@ window.__ModuleLoader__.load({
       }
       g.restore();
 
-      for (const layer of layersOf(doc)) {
+      const BLEND_CANVAS = {
+        normal: 'source-over',
+        multiply: 'multiply',
+        screen: 'screen',
+        overlay: 'overlay',
+        'soft-light': 'soft-light',
+        'linear-dodge': 'lighter',
+      };
+      const groups = new Map((doc.groups || []).map((item) => [item.id, item]));
+      const allLayers = layersOf(doc);
+      const byId = new Map(allLayers.map((item) => [item.id, item]));
+      const lineLayer = allLayers.find((item) => item.role === 'line' && item.visible !== false && !item.image);
+      const maskCache = new Map();
+      const drawContent = (ctx, layer) => {
+        if (layer.image && layer.image.file) drawImageLayer(ctx, layer.image);
+        for (const s of layer.strokes || []) paintStroke(ctx, s);
+      };
+      const maskOf = (id) => {
+        if (maskCache.has(id)) return maskCache.get(id);
+        const target = byId.get(id);
+        if (!target) return null;
+        const c = scratchOf(w, hgt, `mask:${id}`);
+        clearCanvas(c);
+        drawContent(c.getContext('2d'), target);
+        maskCache.set(id, c);
+        return c;
+      };
+      for (const layer of allLayers) {
         if (layer.visible === false) continue;
-        const opacity = layer.opacity === undefined ? 1 : Number(layer.opacity);
+        const group = layer.groupId ? groups.get(layer.groupId) : null;
+        if (group && group.visible === false) continue;
+        const groupOpacity = group && group.opacity !== undefined ? Math.max(0, Math.min(1, Number(group.opacity))) : 1;
+        const opacity = (layer.opacity === undefined ? 1 : Number(layer.opacity)) * groupOpacity;
         if (!opacity) continue;
-        const blend = layer.blend === 'multiply' ? 'multiply' : 'source-over';
+        const blend = BLEND_CANVAS[layer.blend] ? layer.blend : 'normal';
         const strokes = layer.strokes || [];
-        const hasImage = Boolean(layer.image && layer.image.file);
-        // 有橡皮、带透明度或混合模式的层必须走离屏，否则橡皮会把背景也擦穿
         const hasEraser = strokes.some((s) => s.mode === 'eraser');
-        if (opacity === 1 && blend === 'source-over' && !hasEraser) {
-          if (hasImage) drawImageLayer(g, layer.image);
-          for (const s of strokes) paintStroke(g, s);
+        const special = opacity < 1 || blend !== 'normal' || layer.clipTo || layer.hue || hasEraser || (layer.role === 'base' && lineLayer);
+        if (!special) {
+          drawContent(g, layer);
           continue;
         }
-        // 需要整层合成时先画到离屏，再按不透明度/混合模式贴回来
-        const sctx = scratchOf(w, hgt).getContext('2d');
-        sctx.save();
-        sctx.setTransform(1, 0, 0, 1, 0, 0);
-        sctx.globalCompositeOperation = 'source-over';
-        sctx.globalAlpha = 1;
-        sctx.clearRect(0, 0, w, hgt);
-        sctx.restore();
-        if (hasImage) drawImageLayer(sctx, layer.image);
-        for (const s of strokes) paintStroke(sctx, s);
+        let buf = scratchOf(w, hgt, `buf:${layer.id}`);
+        clearCanvas(buf);
+        drawContent(buf.getContext('2d'), layer);
+        if (layer.role === 'base' && lineLayer && layer.id !== lineLayer.id) {
+          // 铺底给线稿让位：线在下面，不能被色块整片盖住
+          const mask = maskOf(lineLayer.id);
+          if (mask) {
+            const bctx = buf.getContext('2d');
+            bctx.save();
+            bctx.globalCompositeOperation = 'destination-out';
+            bctx.drawImage(mask, 0, 0);
+            bctx.restore();
+          }
+        }
+        let src = buf;
+        if (layer.hue) {
+          const hueCan = scratchOf(w, hgt, `hue:${layer.id}`);
+          clearCanvas(hueCan);
+          const hctx = hueCan.getContext('2d');
+          if ('filter' in hctx) hctx.filter = `hue-rotate(${Number(layer.hue)}deg)`;
+          hctx.drawImage(buf, 0, 0);
+          src = hueCan;
+        }
+        if (layer.clipTo) {
+          const mask = maskOf(layer.clipTo);
+          const clipCan = scratchOf(w, hgt, `clip:${layer.id}`);
+          clearCanvas(clipCan);
+          const cctx = clipCan.getContext('2d');
+          cctx.drawImage(src, 0, 0);
+          cctx.globalCompositeOperation = 'destination-in';
+          if (mask) cctx.drawImage(mask, 0, 0);
+          src = clipCan;
+        }
         g.save();
         g.globalAlpha = opacity;
-        g.globalCompositeOperation = blend;
-        g.drawImage(scratchOf(w, hgt), 0, 0);
+        g.globalCompositeOperation = BLEND_CANVAS[blend] || 'source-over';
+        g.drawImage(src, 0, 0);
         g.restore();
       }
-      g.save();
-      g.globalCompositeOperation = 'source-over';
-      g.globalAlpha = 1;
-      g.restore();
     }
 
     /**
@@ -1057,6 +1123,13 @@ window.__ModuleLoader__.load({
       const a = layersOf(prevDoc);
       const b = layersOf(nextDoc);
       if (a.length !== b.length) return false;
+      // v3：有 clipTo / hue / lockAlpha / 非 normal 混合 / 组参数变化时一律全量重绘
+      for (const l of b) {
+        if (l.clipTo || l.hue || l.lockAlpha) return false;
+        if ((l.blend || 'normal') !== 'normal') return false;
+      }
+      const groups = nextDoc.groups || [];
+      if (groups.some((gr) => gr.visible === false || (gr.opacity !== undefined && Number(gr.opacity) !== 1))) return false;
       let changed = -1;
       let added = 0;
       for (let i = 0; i < b.length; i += 1) {
@@ -3285,6 +3358,10 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: 'normal' }, t('blendNormal')),
               h('option', { value: 'multiply' }, t('blendMultiply')),
+              h('option', { value: 'screen' }, t('blendScreen')),
+              h('option', { value: 'overlay' }, t('blendOverlay')),
+              h('option', { value: 'soft-light' }, t('blendSoftLight')),
+              h('option', { value: 'linear-dodge' }, t('blendLinearDodge')),
             ),
           )
           : null,
@@ -3628,6 +3705,10 @@ window.__ModuleLoader__.load({
                 },
                   h('option', { value: 'normal' }, t('blendNormal')),
                   h('option', { value: 'multiply' }, t('blendMultiply')),
+                  h('option', { value: 'screen' }, t('blendScreen')),
+                  h('option', { value: 'overlay' }, t('blendOverlay')),
+                  h('option', { value: 'soft-light' }, t('blendSoftLight')),
+                  h('option', { value: 'linear-dodge' }, t('blendLinearDodge')),
                 ),
                 h('div', { style: { display: 'flex', gap: 6 } },
                   h('button', {

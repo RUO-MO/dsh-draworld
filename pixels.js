@@ -1070,36 +1070,163 @@ export function blitImage(surf, img, x, y, w, h) {
   }
 }
 
+// ---------------------------------------------------------------- v3 层缓冲合成
+// 层内所有笔迹按 normal 叠进本层 buffer，层间按 layer.blend 合成一次。
+// 这样同一层 20 笔 multiply 只压暗一次，而不是叠 20 次。
+
+function blendChannel(mode, cb, cs) {
+  switch (mode) {
+    case "multiply": return cb * cs;
+    case "screen": return cb + cs - cb * cs;
+    case "overlay": return cb <= 0.5 ? 2 * cb * cs : 1 - 2 * (1 - cb) * (1 - cs);
+    case "soft-light": {
+      if (cs <= 0.5) return cb - (1 - 2 * cs) * cb * (1 - cb);
+      const d = cb <= 0.25 ? ((16 * cb - 12) * cb + 4) * cb : Math.sqrt(cb);
+      return cb + (2 * cs - 1) * (d - cb);
+    }
+    case "linear-dodge": return Math.min(1, cb + cs);
+    default: return cs;
+  }
+}
+
+function compositeSurface(dst, src, opacity, mode = "normal") {
+  const lo = Math.max(0, Math.min(1, Number(opacity) === undefined ? 1 : Number(opacity)));
+  if (lo <= 0) return;
+  const dd = dst.data;
+  const sd = src.data;
+  for (let i = 0; i < sd.length; i += 4) {
+    const as = (sd[i + 3] / 255) * lo;
+    if (as <= 0) continue;
+    const ab = dd[i + 3] / 255;
+    const ao = as + ab * (1 - as);
+    if (ao <= 0) continue;
+    for (let c = 0; c < 3; c += 1) {
+      const cs = sd[i + c] / 255;
+      const cb = dd[i + c] / 255;
+      const b = blendChannel(mode, cb, cs);
+      const co = as * (1 - ab) * cs + as * ab * b + (1 - as) * ab * cb;
+      dd[i + c] = Math.round((co / ao) * 255);
+    }
+    dd[i + 3] = Math.round(ao * 255);
+  }
+}
+
+/** 用剪贴目标的 alpha 掩掉本层。 */
+function clipSurface(surf, mask) {
+  const d = surf.data;
+  const m = mask.data;
+  for (let i = 0; i < d.length; i += 4) {
+    d[i + 3] = Math.round((d[i + 3] * m[i + 3]) / 255);
+  }
+}
+
+/** 让本层给墨线让位：alpha *= (1 - 线稿 alpha)。铺底色块不盖住下面的线。 */
+function avoidSurface(surf, mask) {
+  const d = surf.data;
+  const m = mask.data;
+  for (let i = 0; i < d.length; i += 4) {
+    d[i + 3] = Math.round((d[i + 3] * (255 - m[i + 3])) / 255);
+  }
+}
+
+function hueRotate(surf, degrees) {
+  if (!degrees) return;
+  const rad = (Number(degrees) * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const m = [
+    0.213 + cos * 0.787 - sin * 0.213, 0.715 - cos * 0.715 - sin * 0.715, 0.072 - cos * 0.072 + sin * 0.928,
+    0.213 - cos * 0.213 + sin * 0.143, 0.715 + cos * 0.285 + sin * 0.14, 0.072 - cos * 0.072 - sin * 0.283,
+    0.213 - cos * 0.213 - sin * 0.787, 0.715 - cos * 0.715 + sin * 0.715, 0.072 + cos * 0.928 + sin * 0.072,
+  ];
+  const d = surf.data;
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] === 0) continue;
+    const r = d[i];
+    const g = d[i + 1];
+    const b = d[i + 2];
+    d[i] = Math.max(0, Math.min(255, Math.round(r * m[0] + g * m[1] + b * m[2])));
+    d[i + 1] = Math.max(0, Math.min(255, Math.round(r * m[3] + g * m[4] + b * m[5])));
+    d[i + 2] = Math.max(0, Math.min(255, Math.round(r * m[6] + g * m[7] + b * m[8])));
+  }
+}
+
+async function drawLayerSurface(surf, layer, opts = {}) {
+  const alphaScale = opts.alphaScale === undefined ? 1 : opts.alphaScale;
+  if (layer.image) {
+    if (opts.withImages === false) return surf;
+    const img = await loadImage(opts.resolve(layer.image.file));
+    blitImage(surf, img, layer.image.x || 0, layer.image.y || 0, layer.image.w || img.width, layer.image.h || img.height);
+    return surf;
+  }
+  for (const s of layer.strokes || []) {
+    const rgb = parseColor(s.color);
+    const so = s.opacity === undefined ? 1 : Math.max(0, Math.min(1, Number(s.opacity)));
+    const alpha = alphaScale * so;
+    if (alpha <= 0) continue;
+    if (s.mode === "fill") {
+      fillPolygon(surf, s.points || [], s.holes || [], rgb, alpha);
+    } else {
+      const size = Number(s.size) || 8;
+      strokeCapsule(surf, s.points || [], size / 2, rgb, alpha);
+    }
+  }
+  return surf;
+}
+
 /**
- * 文档 → 位图。opts.withImages=false 时不画图片层，opts.onlyImage 只画某张图片层。
+ * 文档 → 位图。v3：每组/层按 role 顺序（doc.layers 已排好），
+ * blend≠normal / clipTo / hue≠0 的层先画进独立 buffer，再整层合成一次。
  */
 export async function rasterDoc(doc, opts = {}) {
   const w = doc.width || 1024;
   const h = doc.height || 1024;
-  const surf = makeSurface(w, h);
+  const out = makeSurface(w, h);
   const withImages = opts.withImages !== false;
+  const groups = new Map((doc.groups || []).map((g) => [g.id, g]));
+  const maskCache = new Map();
+  const layerById = new Map((doc.layers || []).map((l) => [l.id, l]));
+  const lineLayer = (doc.layers || []).find((l) => l.role === "line" && l.visible !== false && !l.image);
+  const maskOf = async (id) => {
+    if (maskCache.has(id)) return maskCache.get(id);
+    const target = layerById.get(id);
+    let mask = null;
+    if (target) {
+      mask = makeSurface(w, h);
+      await drawLayerSurface(mask, { ...target, blend: "normal", clipTo: null, hue: 0, opacity: 1 }, { resolve: opts.resolve, withImages, alphaScale: 1 });
+    }
+    maskCache.set(id, mask);
+    return mask;
+  };
   for (const layer of doc.layers || []) {
     if (layer.visible === false) continue;
-    const lo = layer.opacity === undefined ? 1 : Math.max(0, Math.min(1, Number(layer.opacity)));
-    if (layer.image) {
-      if (!withImages) continue;
-      const img = await loadImage(opts.resolve(layer.image.file));
-      blitImage(surf, img, layer.image.x || 0, layer.image.y || 0, layer.image.w || img.width, layer.image.h || img.height);
+    const group = layer.groupId ? groups.get(layer.groupId) : null;
+    if (group && group.visible === false) continue;
+    const groupOpacity = group ? Math.max(0, Math.min(1, Number(group.opacity) === undefined ? 1 : Number(group.opacity))) : 1;
+    const lo = Math.max(0, Math.min(1, Number(layer.opacity) === undefined ? 1 : Number(layer.opacity)));
+    const opacity = lo * groupOpacity;
+    if (opacity <= 0) continue;
+    const special = (layer.blend && layer.blend !== "normal") || layer.clipTo || layer.hue || (layer.image && opacity < 1) || (layer.role === "base" && lineLayer);
+    if (!special) {
+      await drawLayerSurface(out, layer, { resolve: opts.resolve, withImages, alphaScale: opacity });
       continue;
     }
-    for (const s of layer.strokes || []) {
-      const rgb = parseColor(s.color);
-      const so = s.opacity === undefined ? 1 : Math.max(0, Math.min(1, Number(s.opacity)));
-      const alpha = lo * so;
-      if (s.mode === "fill") {
-        fillPolygon(surf, s.points || [], s.holes || [], rgb, alpha);
-      } else {
-        const size = Number(s.size) || 8;
-        strokeCapsule(surf, s.points || [], size / 2, rgb, alpha);
-      }
+    const buf = makeSurface(w, h);
+    await drawLayerSurface(buf, layer, { resolve: opts.resolve, withImages, alphaScale: 1 });
+    if (layer.hue) hueRotate(buf, layer.hue);
+    if (layer.clipTo) {
+      const mask = await maskOf(layer.clipTo);
+      if (mask) clipSurface(buf, mask);
+      else buf.data.fill(0);
     }
+    // 铺底给线稿让位：否则 line 在下面会被色块整片盖住
+    if (layer.role === "base" && lineLayer && layer.id !== lineLayer.id) {
+      const lineMask = await maskOf(lineLayer.id);
+      if (lineMask) avoidSurface(buf, lineMask);
+    }
+    compositeSurface(out, buf, opacity, layer.blend || "normal");
   }
-  return surf;
+  return out;
 }
 
 export function cropSurface(surf, rect) {

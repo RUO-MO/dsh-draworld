@@ -70,6 +70,13 @@ assertLossless(copied, 'copy');
 if (copied.computedBy !== 'host') throw new Error('computedBy 不是 host');
 if (!copied.paintLayers || copied.paintLayers.length !== 5) throw new Error('不是 5 层');
 
+// 把工具产出的真实文档用宿主 rasterDoc 渲一张，检查 v3 层缓冲合成效果
+const { rasterDoc, encodePng } = await import('../pixels.js');
+const savedDoc = JSON.parse(fs.readFileSync(path.join(dir, 'doc.json'), 'utf8'));
+const previewSurf = await rasterDoc(savedDoc, { resolve: (f) => path.join(dir, f) });
+fs.writeFileSync('tools/layer-preview.png', encodePng(previewSurf.data, previewSurf.w, previewSurf.h));
+console.log('preview: tools/layer-preview.png');
+
 const viewed = await definition.execute({ action: 'view' });
 assertLossless(viewed, 'view');
 console.log('view:', viewed.ok, 'layers', viewed.layersSummary.length, 'preview', Boolean(viewed.preview));
@@ -105,6 +112,20 @@ const doc2 = await definition.execute({ action: 'doc' });
 assertLossless(doc2, 'doc2');
 if (doc2.bounds.x !== 0) throw new Error(`-0 没洗掉：bounds.x=${doc2.bounds.x}`);
 console.log('minus-zero guard: bounds', JSON.stringify(doc2.bounds));
+
+// v3 锁定透明像素：空层先关着画一笔，锁上后画到别处应被裁掉
+const lockedLayer = await definition.execute({ action: 'layer', layerOp: 'add', name: '锁透明', lockAlpha: true, blend: 'normal' });
+const lockId = lockedLayer.layer.id;
+const blocked = await definition.execute({ action: 'draw', layer: lockId, points: [[10, 10], [20, 10]], size: 4 });
+if (blocked.ok) throw new Error('空 lockAlpha 层不该能落笔');
+await definition.execute({ action: 'layer', layerOp: 'set', layer: lockId, lockAlpha: false });
+await definition.execute({ action: 'draw', layer: lockId, points: [[10, 10], [40, 10]], size: 6 });
+await definition.execute({ action: 'layer', layerOp: 'set', layer: lockId, lockAlpha: true });
+const lockBefore = (await definition.execute({ action: 'doc' })).layers.find((l) => l.id === lockId).strokes;
+await definition.execute({ action: 'draw', layer: lockId, points: [[80, 80], [90, 80]], size: 4 });
+const lockAfter = (await definition.execute({ action: 'doc' })).layers.find((l) => l.id === lockId).strokes;
+console.log('lockAlpha:', lockBefore, '->', lockAfter);
+if (lockAfter !== lockBefore) throw new Error('lockAlpha 越画越界了');
 
 dispose();
 process.exit(0);
