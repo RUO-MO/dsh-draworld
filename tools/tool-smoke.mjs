@@ -154,18 +154,15 @@ if (!groupOff.ok || groupOff.groups.find((g) => g.id === 'g_color').visible !== 
 await definition.execute({ action: 'layer', layerOp: 'group', groupId: 'g_color', visible: true });
 console.log('group ok:', groupOff.groups.length);
 
-// 导出四格式：PNG / 分层 SVG / 逐层 PNG / 分层 PSD
+// 导出三格式：PNG / 分层 SVG / 逐层 PNG（PSD 不做验证）
 const exported = await definition.execute({ action: 'export', format: 'all' });
 console.log('export:', JSON.stringify(exported.files));
-if (!exported.ok || exported.files.length !== 4) throw new Error('导出格式不全');
+if (!exported.ok || exported.files.length !== 3) throw new Error('导出格式不全');
 const svgFile = exported.files.find((f) => f.format === 'svg');
-const psdFile = exported.files.find((f) => f.format === 'psd');
 const pngsFile = exported.files.find((f) => f.format === 'pngs');
 if (!fs.readFileSync(svgFile.path, 'utf8').startsWith('<svg')) throw new Error('SVG 不对');
-const psdHead = fs.readFileSync(psdFile.path);
-if (psdHead.subarray(0, 4).toString('ascii') !== '8BPS') throw new Error('PSD 头不对');
 if (!fs.existsSync(`${pngsFile.path}/00-composite.png`)) throw new Error('PNG 序列缺合成图');
-console.log('export ok: svg', fs.statSync(svgFile.path).size, 'psd', psdHead.length, 'pngs', pngsFile.count);
+console.log('export ok: svg', fs.statSync(svgFile.path).size, 'pngs', pngsFile.count);
 
 dispose();
 process.exit(0);

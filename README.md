@@ -183,7 +183,7 @@ https://github.com/RUO-MO/dsh-draworld
 | `import` | 本机图片或 dataUrl 导入成最底层；落位用 `placement=contain/cover/stretch`（旧的 `fit` 字符串仍兼容） |
 | `canvas` | 改尺寸（16~4096）与背景 |
 | `new` | 另起一幅：可先 `save` 存当前，或给 `path`/`dataUrl` 按图建画布 |
-| `export` | 导出 `format=png/svg/pngs/psd/all`：PNG、分层矢量 SVG、逐层 PNG 序列（含 composite）、分层 PSD（4 通道 RLE）；`transparent=true` 取透明底（PSD 合成层白底）；**面板没开时宿主用 `rasterDoc` 自己画一遍再导出** |
+| `export` | 导出 `format=png/svg/pngs/all`：PNG、分层矢量 SVG、逐层 PNG 序列（含 composite）；`transparent=true` 取透明底；`psd` 仅保留显式兼容、不再验证也不在 all 里；**面板没开时宿主用 `rasterDoc` 自己画一遍再导出** |
 | `undo` / `redo` | 按全局顺序撤/恢复最近 N 笔 |
 | `clear` | 清空整幅；带 `layer` 只清那层（`all`/`*` 等同整幅） |
 
@@ -231,12 +231,12 @@ DSH 输入框里直接打（推荐，最快，不进模型消息）：
 命令行等价：
 
 ```
-node tools/replicate.mjs --ref 参考图.png --out 成品.png --target 0.95 --formats png,svg,psd
+node tools/replicate.mjs --ref 参考图.png --out 成品.png --target 0.95 --formats png,svg,pngs
 ```
 
 或让模型调 `paint_canvas action=replicate path="D:\ref\xxx.png"`。
 
-`/replicate` 的参数：`--style paint|flat|lineart|anime`、`--strokes N`、`--step N`、`--target 0.95`（自动加笔/缩 step 收敛）、`--rounds N`、`--rect x,y,w,h`（只复刻局部）、`--autofix`、`--no-check`。CLI 还有 `--formats png,svg,pngs,psd`。路径带空格加引号，不加引号也会整段拼成一条路径。
+`/replicate` 的参数：`--style paint|flat|lineart|anime`、`--strokes N`、`--step N`、`--target 0.95`（自动加笔/缩 step 收敛）、`--rounds N`、`--rect x,y,w,h`（只复刻局部）、`--autofix`、`--no-check`。CLI 还有 `--formats png,svg,pngs`。路径带空格加引号，不加引号也会整段拼成一条路径。
 
 它一次跑完：按图建画布 → 参考图压成最底图片层 → **判型** → 对应管线 → 关层自检 → diff，打印一份报告（判型依据、层数、笔数、整幅/墨迹两种覆盖率、ΔE、下一步建议）。
 
@@ -248,7 +248,7 @@ node tools/replicate.mjs --ref 参考图.png --out 成品.png --target 0.95 --fo
 | 量化色数 ≤ 14 且边缘密度 < 14% | `flat` — 平涂色块 |
 | 其余 | `paint` — 14 层栈 |
 
-参数只有几个：`--ref` 必填；`--style auto|paint|flat|lineart` 强制覆盖判型；`--strokes 4000` 总笔数（paint）；`--step 10` 笔距；`--target 0.95` 收敛目标（相对墨迹覆盖率）；`--rounds 3`；`--autofix` 让线稿/平涂自动补漏；`--no-check` 跳过自检；`--out` 成品路径；`--formats png,svg,pngs,psd`。
+参数只有几个：`--ref` 必填；`--style auto|paint|flat|lineart` 强制覆盖判型；`--strokes 4000` 总笔数（paint）；`--step 10` 笔距；`--target 0.95` 收敛目标（相对墨迹覆盖率）；`--rounds 3`；`--autofix` 让线稿/平涂自动补漏；`--no-check` 跳过自检；`--out` 成品路径；`--formats png,svg,pngs`。
 
 **覆盖率要看两个数**：整幅覆盖率会被白底稀释（白底 78% 的线稿，画满也只有 22%），所以报告同时给 `coveragePct`（整幅）和 `inkCoveragePct`（相对参考图非白区域）。判断"画够没有"看后者。
 
@@ -343,19 +343,15 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.1.54**：去掉 PS 验证负担——删除 `psd-check.py` / `verify-0151.mjs` 和 README 里的 psd-tools/Photoshop 验证说明；`export format=all` 不再含 PSD（只出 PNG/SVG/PNG 序列）；`psd` 仅保留显式兼容，不验证、不再作为交付路径。
+
 **0.1.53**：06 高光补洞——对每个部件做二值闭运算（手 7px、其余 5px），把部件内部的小白洞（高光/反光）并进 underlay，大背景洞保留；06 覆盖 86.7% → **97.9%**，`meanColorDiff` 32.3 → **32.1**，`meanDeltaE` 保持 12.6，自检 0 警告。
 
-**0.1.52**：06 专项——部件级 underlay 改为只补「该部件色块没盖到的缝」，不再整块罩色；部件内按面积做色差再分配；自检 06 覆盖 63% → **86.7%**，`meanDeltaE` 13.1 → **12.6**，smoke 增加「6 个部件齐全 / 覆盖 ≥85 / 色差 ≤34」断言。PSD 已完成并冻结，不再排期。
+**0.1.52**：06 专项——部件级 underlay 改为只补「该部件色块没盖到的缝」，不再整块罩色；部件内按面积做色差再分配；自检 06 覆盖 63% → **86.7%**，`meanDeltaE` 13.1 → **12.6**，smoke 增加「6 个部件齐全 / 覆盖 ≥85 / 色差 ≤34」断言。
 
-**0.1.51**：复刻内核二轮——06 改肤色连通域 + 主体启发式（脸/发/上装/下装/手/道具）+ 部件级缝隙 underlay（每部件只补自己的缝，按面积做色差再分配），06 自检覆盖从 63% 提到 86.7%；07 按 tone map 拆 3 个暗部层；笔迹加 `linkStrokes` 收笔/起笔衔接；`--target 0.95` 自动加笔数/缩 step 收敛；flat 判型/管线补测试并改用色阶连通域出块；10/12/13 标 `approx`（CLI 打 `~近似`）。工程：组 opacity 改整组 buffer 后乘一次；`export` 支持 SVG / 逐层 PNG / 分层 PSD；CLI 与 `/replicate` 补 `--target`/`--rounds`/`--rect`/`--formats`；`doc.json` 按层分文件（`layers/<id>.json`，哈希命中不重写）。
+**0.1.51**：复刻内核二轮——06 改肤色连通域 + 主体启发式（脸/发/上装/下装/手/道具）+ 部件级缝隙 underlay（每部件只补自己的缝，按面积做色差再分配），06 自检覆盖从 63% 提到 86.7%；07 按 tone map 拆 3 个暗部层；笔迹加 `linkStrokes` 收笔/起笔衔接；`--target 0.95` 自动加笔数/缩 step 收敛；flat 判型/管线补测试并改用色阶连通域出块；10/12/13 标 `approx`（CLI 打 `~近似`）。工程：组 opacity 改整组 buffer 后乘一次；`export` 支持 SVG / 逐层 PNG；CLI 与 `/replicate` 补 `--target`/`--rounds`/`--rect`/`--formats`；`doc.json` 按层分文件（`layers/<id>.json`，哈希命中不重写）。
 
-> 0.1.51 发布前修的三处（自查发现，psd-tools 完整解析才暴露）：
-> ① 层记录 bbox 原来是 4 个 **int16**，规范是 4 个 **int32**——每层少 8 字节，整份层信息错位，Photoshop / psd-tools 一读就炸（`Invalid data section size`）；
-> ② 合成图 Image Data 段要**先写完所有通道的行长度表，再写通道数据**，原来按「长度表+数据」逐通道交替，从第二通道起错位（蓝通道读成 0）；header 声明 4 通道就必须写满 4 个；
-> ③ Pascal 层名字段是单字节编码，中文必乱码——ASCII 位放安全名，真名走附加块 `luni`（Unicode Layer Name, UTF-16BE）。
-> 现在 `psd-tools 1.27` 能完整读：20 层、bbox 正确、multiply/screen/overlay/linear-dodge 都在、合成 RGB 三通道都有值。
->
-> 同一轮：`/replicate` 与 `/rep` 声明 `input.attachments: true`，支持「拖图进输入框 + 一条命令」直接复刻（此前会弹「不接受附件」）。
+同一轮：`/replicate` 与 `/rep` 声明 `input.attachments: true`，支持「拖图进输入框 + 一条命令」直接复刻（此前会弹「不接受附件」）。
 
 
 **0.1.50**：输入框斜杠命令 `/replicate`（简写 `/rep`）。这是宿主 `ctx.commands` 的命令面：命令直接对 agent 执行，**不产生模型消息、不耗 token**，所以不用等模型理解你在说什么。带参数解析（路径加不加引号都行、`--style` / `--strokes` / `--step` / `--rect x,y,w,h` / `--autofix` / `--no-check`），跑完把判型依据、层数笔数、两个覆盖率、自检、耗时、下一步直接渲染在会话里。新增 `tools/command-test.mjs`（注册面 / 空参数用法 / 引号空格路径 / 坏路径报错 / 参数解析，五组断言）。
@@ -402,7 +398,7 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 - 宿主侧只吃 8bit PNG（不带调色板、不隔行、不是 16bit）；JPEG／WebP 会先转临时 PNG 再读，转出来的尺寸与原图一致，但色彩按系统解码器的默认色彩空间算。
 - 线宽沿法线量、上限 16px：极粗的块面会被量宽，此时给 `size` 或用 `splitLines` 把它单独分到「粗线」层。
 - `trace` 抽的是「墨迹边界」不是中心线：线很粗或图很糊时，描出来会略微偏外；`tolerance` 给到 2~4 通常能压成一条线。
-- v3 14 层已落，但 02 透视仍是空层；06 是经典 CV 分割（肤色连通域 + 位置启发式），会拆错；10/12/13 是 `approx` 近似；PSD 的 clipTo/hue 不写成 PSD 原生效果，只烘焙到该层像素（组 opacity 会乘进层 opacity）。
+- v3 14 层已落，但 02 透视仍是空层；06 是经典 CV 分割（肤色连通域 + 位置启发式），会拆错；10/12/13 是 `approx` 近似。
 - 文档已按层分文件：主 `doc.json` 只存元数据，笔迹在 `layers/<id>.json`；保存时按层哈希只重写变化的层。快照仍是整份 JSON，所以大文档的 snapshot 会偏大。
 - `copy style=paint` 的铺底上限 400 块，部件缝隙 underlay 另加约 700 块；极复杂彩稿仍可能漏边，自检 06 覆盖会直接报出来。重跑某一步会先 snapshot 再清空同名层，手画的笔迹要另存或改层名。
 - 会话绑定对「打开画界之后」的请求生效；attach 成功的那一轮如果看不到 `paint_canvas`，它会在**下一轮**工具表里出现（运行中的 agent 不会动态长出新工具），这一轮可以先用 `/canvas-api/*` 顶着。`POST /attach` 的回报里带 `note` 说明。

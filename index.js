@@ -3230,7 +3230,7 @@ export function apply(ctx, config = {}) {
         height: { type: "number", description: "canvas: 新高度 16~4096。" },
         background: { type: "string", description: "canvas: 背景色 #rrggbb。" },
         transparent: { type: "boolean", description: "export: 导出透明底那份（PNG/PNG 序列；PSD 合成层放白底）。" },
-        format: { type: "string", description: "export: png（默认）/ svg（分层矢量）/ pngs（逐层 PNG 序列）/ psd（分层 PSD）/ all。也可用 formats 传数组。" },
+        format: { type: "string", description: "export: png（默认）/ svg（分层矢量）/ pngs（逐层 PNG 序列）/ all。psd 仅显式兼容、不验证也不含在 all 里。" },
         formats: { type: "array", items: { type: "string" }, description: "export: 一次导出多种，如 [\"png\",\"svg\",\"psd\"]。" },
         outDir: { type: "string", description: "export: pngs 的输出目录；path 在单格式时也可直接当目录。" },
         save: {
@@ -3640,7 +3640,7 @@ export function apply(ctx, config = {}) {
             const formats = (Array.isArray(rawFormats) ? rawFormats : String(rawFormats || "png").split(","))
               .map((s) => String(s).trim().toLowerCase())
               .filter((s) => ["png", "svg", "pngs", "psd", "all"].includes(s));
-            if (formats.includes("all")) formats.splice(0, formats.length, "png", "svg", "pngs", "psd");
+            if (formats.includes("all")) formats.splice(0, formats.length, "png", "svg", "pngs");
             if (formats.length === 0) formats.push("png");
             const mod = await import("./pixels.js");
             const renderHost = async () => {
