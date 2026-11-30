@@ -254,7 +254,7 @@ node tools/replicate.mjs --ref 参考图.png --out 成品.png --target 0.95 --fo
 
 **复刻一张图**的闭环：彩稿分两种走法——平涂/线色分明的走 `posterize`（色阶分区铺色 ± 边界线稿）；厚涂、渐变、火焰、毛发这种没有闭合边界的走 `copy style=paint`（五步铺色，默认 5 层、约 2000 笔）；纯线稿走 `copy`/`trace` → 再 `fix` 补漏；想手工精修再按 `ref` 看细节 → `palette` 定配色 → `trace` 抽轮廓 → `pick` 确认某点在不在线上 → `draw`（长线用 `batches`）→ `view layer=… rect=… zoom=2` 看自己那块 → `compare` 看差多少（`coveragePct` 往 90+ 推、`extraPct` 压下去）→ 收尾前 `snapshot` 兜底。整段流程与协议文本都写进了会话提示词，模型看得到。
 
-**`style=paint` 14 层栈复刻出来的样子**（1080×1440 彩稿 → 14 层：固有色 400 块 + 暗部/线稿/纹理/高光等约 3900 笔；v3 层缓冲合成，shadow/line 走 multiply、highlight 走 screen，全矢量可编辑，无图片层）：
+**`style=paint` 14 层栈复刻出来的样子**（1080×1440 彩稿 → 14 层：固有色 400 块 + 部件级缝隙 underlay 约 800 块 + 暗部/线稿/纹理/高光等约 4300 笔；v3 层缓冲合成，shadow/line 走 multiply、highlight 走 screen，全矢量可编辑）：
 
 ![笔触复刻](docs/assets/paint-replica.png)
 
@@ -265,7 +265,7 @@ node tools/replicate.mjs --ref 参考图.png --out 成品.png --target 0.95 --fo
 | 03 | 精线稿 `line` | 色阶边界短硬笔，ΔL/Δchroma 过线才描 | multiply |
 | 04 | 线稿上色 `lineColor` | 复用 03 线形、取原图局部色；`clipTo: role:line` + `lockAlpha` | normal |
 | 05 | 闭塞线 `occlusion` | tone map 比固有色暗 35+ 的窄缝，短笔 | multiply |
-| 06a–f | 固有色 `base` | 先 24 块粗色块 underlay 兜剪影；再按肤色连通域 + 暗色/位置/上下半身拆 脸/头发/上装/下装/手/道具；大色块 fill + 覆盖率贪心 | normal |
+| 06a–f | 固有色 `base` | 肤色连通域 + 位置拆 脸/头发/上装/下装/手/道具；每个部件只在「色块没盖到的缝」补 underlay，按部件平均色做色差再分配；大色块 fill + 覆盖率贪心 | normal |
 | 07 | 一级暗部 `shadow1` | 按 tone map 拆 **浅/中/深 3 层**（−4/−13/−28 起），各自笔宽/笔压/透明度；结构张量方向场 | multiply |
 | 08 | 二级暗部 `shadow2` | 更深的明暗交界（tone<−8），小笔补 | multiply |
 | 09 | 铺光大关系 `lightblock` | 亮区（tone>8）宽笔、低透明度 | overlay |
@@ -343,7 +343,9 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
-**0.1.51**：复刻内核二轮——06 改肤色连通域 + 主体启发式（脸/发/上装/下装/手/道具）+ 主体剪影 underlay（按区域平均色）；07 按 tone map 拆 3 个暗部层；笔迹加 `linkStrokes` 收笔/起笔衔接；`--target 0.95` 自动加笔数/缩 step 收敛；flat 判型/管线补测试并改用色阶连通域出块；10/12/13 标 `approx`（CLI 打 `~近似`）。工程：组 opacity 改整组 buffer 后乘一次；`export` 支持 SVG / 逐层 PNG / 分层 PSD；CLI 与 `/replicate` 补 `--target`/`--rounds`/`--rect`/`--formats`；`doc.json` 按层分文件（`layers/<id>.json`，哈希命中不重写）。
+**0.1.52**：06 专项——部件级 underlay 改为只补「该部件色块没盖到的缝」，不再整块罩色；部件内按面积做色差再分配；自检 06 覆盖 63% → **86.7%**，`meanDeltaE` 13.1 → **12.6**，smoke 增加「6 个部件齐全 / 覆盖 ≥85 / 色差 ≤34」断言。PSD 已完成并冻结，不再排期。
+
+**0.1.51**：复刻内核二轮——06 改肤色连通域 + 主体启发式（脸/发/上装/下装/手/道具）+ 部件级缝隙 underlay（每部件只补自己的缝，按面积做色差再分配），06 自检覆盖从 63% 提到 86.7%；07 按 tone map 拆 3 个暗部层；笔迹加 `linkStrokes` 收笔/起笔衔接；`--target 0.95` 自动加笔数/缩 step 收敛；flat 判型/管线补测试并改用色阶连通域出块；10/12/13 标 `approx`（CLI 打 `~近似`）。工程：组 opacity 改整组 buffer 后乘一次；`export` 支持 SVG / 逐层 PNG / 分层 PSD；CLI 与 `/replicate` 补 `--target`/`--rounds`/`--rect`/`--formats`；`doc.json` 按层分文件（`layers/<id>.json`，哈希命中不重写）。
 
 > 0.1.51 发布前修的三处（自查发现，psd-tools 完整解析才暴露）：
 > ① 层记录 bbox 原来是 4 个 **int16**，规范是 4 个 **int32**——每层少 8 字节，整份层信息错位，Photoshop / psd-tools 一读就炸（`Invalid data section size`）；
@@ -400,6 +402,6 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 - `trace` 抽的是「墨迹边界」不是中心线：线很粗或图很糊时，描出来会略微偏外；`tolerance` 给到 2~4 通常能压成一条线。
 - v3 14 层已落，但 02 透视仍是空层；06 是经典 CV 分割（肤色连通域 + 位置启发式），会拆错；10/12/13 是 `approx` 近似；PSD 的 clipTo/hue 不写成 PSD 原生效果，只烘焙到该层像素（组 opacity 会乘进层 opacity）。
 - 文档已按层分文件：主 `doc.json` 只存元数据，笔迹在 `layers/<id>.json`；保存时按层哈希只重写变化的层。快照仍是整份 JSON，所以大文档的 snapshot 会偏大。
-- `copy style=paint` 的铺底默认 120 块、上限 400 块；极复杂彩稿可能到不了 95% 覆盖率，纯白袍/高光区本来就不计面积。重跑某一步会先 snapshot 再清空同名层，手画的笔迹要另存或改层名。
+- `copy style=paint` 的铺底上限 400 块，部件缝隙 underlay 另加约 700 块；极复杂彩稿仍可能漏边，自检 06 覆盖会直接报出来。重跑某一步会先 snapshot 再清空同名层，手画的笔迹要另存或改层名。
 - 会话绑定对「打开画界之后」的请求生效；attach 成功的那一轮如果看不到 `paint_canvas`，它会在**下一轮**工具表里出现（运行中的 agent 不会动态长出新工具），这一轮可以先用 `/canvas-api/*` 顶着。`POST /attach` 的回报里带 `note` 说明。
 - 界面代码改动后需要刷新一次页面才会生效；宿主代码改动需要停用再启用插件。

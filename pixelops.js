@@ -635,7 +635,132 @@ function splitFillParts(fills, cut) {
     .map((k) => ({ key: k, name: labels[k], fills: parts[k] }));
 }
 
-/** HSL 色相旋转，给镭射层按 x 位置铺彩虹。 */
+/**
+ * 部件级 underlay：先用 400 个色块把主体像素标成部件，再向未覆盖的缝隙做多源 BFS 生长，
+ * 每个部件得到完整区域；区域里「色块没盖到」的像素按局部平均色补 underlay，
+ * 最后把整块部件的平均色差按面积再分配给 underlay，避免整块偏色。
+ */
+function buildPartUnderlays(parts, cut, bg, inset = 1.2) {
+  const { w, h, data } = cut;
+  const subject = new Uint8Array(w * h);
+  for (let p = 0, i = 0; p < w * h; p += 1, i += 4) {
+    if (data[i + 3] >= 16 && !bg[p]) {
+      const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      const chroma = Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]);
+      if (lum < 235 || (chroma > 22 && lum < 252)) subject[p] = 1;
+    }
+  }
+  const covered = new Uint8Array(w * h);
+  const label = new Int16Array(w * h).fill(-1);
+  for (let pi = 0; pi < parts.length; pi += 1) {
+    for (const fill of parts[pi].fills) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const p of fill.points) {
+        x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]);
+        y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]);
+      }
+      const coveredPts = inset > 0 ? shrinkPolygon(fill.points, inset) : fill.points;
+      for (let y = Math.max(0, Math.floor(y0)); y <= Math.min(h - 1, Math.ceil(y1)); y += 1) {
+        for (let x = Math.max(0, Math.floor(x0)); x <= Math.min(w - 1, Math.ceil(x1)); x += 1) {
+          const q = y * w + x;
+          if (!subject[q]) continue;
+          if (label[q] < 0 && pointInPolygon(x, y, fill.points)) {
+            if (!(fill.holes || []).some((hole) => pointInPolygon(x, y, hole))) label[q] = pi;
+          }
+          if (!covered[q] && pointInPolygon(x, y, coveredPts)) {
+            if (!(fill.holes || []).some((hole) => pointInPolygon(x, y, hole))) covered[q] = 1;
+          }
+        }
+      }
+    }
+  }
+  // 多源 BFS：色块之间的缝隙归最近的部件
+  const queue = new Int32Array(w * h);
+  let qh = 0;
+  let qt = 0;
+  for (let p = 0; p < w * h; p += 1) if (subject[p] && label[p] >= 0) queue[qt++] = p;
+  while (qh < qt) {
+    const q = queue[qh++];
+    const l = label[q];
+    const x = q % w;
+    const y = (q - x) / w;
+    const nb = [x > 0 ? q - 1 : -1, x < w - 1 ? q + 1 : -1, y > 0 ? q - w : -1, y < h - 1 ? q + w : -1];
+    for (const nq of nb) {
+      if (nq < 0 || !subject[nq] || label[nq] >= 0) continue;
+      label[nq] = l;
+      queue[qt++] = nq;
+    }
+  }
+  const out = {};
+  for (let pi = 0; pi < parts.length; pi += 1) {
+    const part = parts[pi];
+    const mask = new Uint8Array(w * h);
+    let refR = 0, refG = 0, refB = 0, refN = 0;
+    for (let p = 0, i = 0; p < w * h; p += 1, i += 4) {
+      if (label[p] !== pi) continue;
+      refR += data[i]; refG += data[i + 1]; refB += data[i + 2]; refN += 1;
+      if (!covered[p]) mask[p] = 1; // 只补色块没盖到的缝，别整块盖到别的部件上
+    }
+    if (refN === 0) continue;
+    const refAvg = [refR / refN, refG / refN, refB / refN];
+    let underMaskArea = 0;
+    for (let p = 0; p < w * h; p += 1) if (mask[p]) underMaskArea += 1;
+    const under = maskToFills(mask, w, h, rgbHex(...refAvg), 12, 0.9).map((f) => {
+      let sr = 0, sg = 0, sb = 0, sn = 0;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const p of f.points) {
+        x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]);
+        y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]);
+      }
+      for (let y = Math.max(0, Math.floor(y0)); y <= Math.min(h - 1, Math.ceil(y1)); y += 3) {
+        for (let x = Math.max(0, Math.floor(x0)); x <= Math.min(w - 1, Math.ceil(x1)); x += 3) {
+          const q = y * w + x;
+          if (!subject[q] || covered[q]) continue; // 只取色块没盖到的缝
+          if (!pointInPolygon(x, y, f.points)) continue;
+          if (f.holes.some((hole) => pointInPolygon(x, y, hole))) continue;
+          const i = q * 4;
+          sr += data[i]; sg += data[i + 1]; sb += data[i + 2]; sn += 1;
+        }
+      }
+      return {
+        color: sn ? rgbHex(sr / sn, sg / sn, sb / sn) : rgbHex(...refAvg),
+        points: f.points,
+        // 小手洞（高光/白斑）用部件色补掉；大洞是背景，保留
+        holes: f.holes.filter((h) => Math.abs(polygonArea(h)) > Math.max(300, underMaskArea * 0.02)),
+        area: f.area,
+      };
+    });
+    // 色差再分配：整块部件（色块 + underlay）按面积算平均，和参考均值差多少就补到 underlay 上
+    let fillArea = 0, fillR = 0, fillG = 0, fillB = 0;
+    for (const fill of part.fills) {
+      const [r, g, b] = hexToRgb(fill.color);
+      fillArea += fill.area;
+      fillR += r * fill.area; fillG += g * fill.area; fillB += b * fill.area;
+    }
+    const underArea = under.reduce((n, f) => n + f.area, 0);
+    const totalArea = fillArea + underArea;
+    if (totalArea > 0) {
+      let outR = 0, outG = 0, outB = 0;
+      for (const f of under) {
+        const [r, g, b] = hexToRgb(f.color);
+        outR += r * f.area; outG += g * f.area; outB += b * f.area;
+      }
+      const meanR = (fillR + outR) / totalArea;
+      const meanG = (fillG + outG) / totalArea;
+      const meanB = (fillB + outB) / totalArea;
+      const clamp = (v) => Math.max(-14, Math.min(14, v));
+      const dR = clamp(refAvg[0] - meanR);
+      const dG = clamp(refAvg[1] - meanG);
+      const dB = clamp(refAvg[2] - meanB);
+      for (const f of under) {
+        const [r, g, b] = hexToRgb(f.color);
+        f.color = rgbHex(r + dR, g + dG, b + dB);
+      }
+    }
+    out[part.key] = under;
+  }
+  return out;
+}
 function shiftHueHex(hex, degrees) {
   const [r0, g0, b0] = hexToRgb(hex).map((v) => v / 255);
   const max = Math.max(r0, g0, b0);
@@ -681,13 +806,13 @@ function shrinkPolygon(points, inset) {
 }
 
 /** 主体 mask → 带洞的填色多边形（铺底 underlay，保证 06 覆盖到剪影）。 */
-function maskToFills(mask, w, h, color) {
+function maskToFills(mask, w, h, color, minArea = 40, simplifyTol = 1.5) {
   const loops = stitchSegments(marchingSquares(mask, w, h)).map((raw) => {
     const pts = raw.map((p) => [p[0] / 2, p[1] / 2]);
     if (pts.length > 3 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 1.5) pts.pop();
-    const simplified = rdp(pts, 1.5);
+    const simplified = rdp(pts, simplifyTol);
     return { pts: simplified, area: polygonArea(simplified) };
-  }).filter((v) => v.pts.length >= 3 && v.area > 40).sort((a, b) => b.area - a.area);
+  }).filter((v) => v.pts.length >= 3 && v.area > minArea).sort((a, b) => b.area - a.area);
   const parents = loops.map(() => -1);
   for (let i = 0; i < loops.length; i += 1) {
     const p0 = loops[i].pts[0];
@@ -846,45 +971,24 @@ function paintBaseFromBitmap(cut, rect, opts) {
     opacity: 1,
     points: f.points.concat([f.points[0]]),
   }));
-  // 06 兜底 underlay：主体剪影按区域取原图平均色，保证覆盖到整个剪影（部件再压上去）
-  let underFills = [];
-  {
-    const subjectMask = new Uint8Array(w * h);
-    for (let p = 0, i = 0; p < w * h; p += 1, i += 4) {
-      if (data[i + 3] >= 16 && !bg[p]) subjectMask[p] = 1;
-    }
-    underFills = maskToFills(subjectMask, w, h, "#808080").map((f) => {
-      let sr = 0, sg = 0, sb = 0, sn = 0;
-      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      for (const p of f.points) {
-        x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]);
-        y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]);
-      }
-      for (let y = Math.max(0, Math.floor(y0)); y <= Math.min(h - 1, Math.ceil(y1)); y += 4) {
-        for (let x = Math.max(0, Math.floor(x0)); x <= Math.min(w - 1, Math.ceil(x1)); x += 4) {
-          if (!pointInPolygon(x, y, f.points)) continue;
-          if (f.holes.some((hole) => pointInPolygon(x, y, hole))) continue;
-          const i = (y * w + x) * 4;
-          if (data[i + 3] < 16) continue;
-          sr += data[i]; sg += data[i + 1]; sb += data[i + 2]; sn += 1;
-        }
-      }
-      return {
-        color: sn ? rgbHex(sr / sn, sg / sn, sb / sn) : "#808080",
-        points: shift(f.points),
-        holes: f.holes.map((hole) => shift(hole)),
-        area: f.area,
-      };
-    });
-  }
+  // 06 部件级 underlay：每个部件先补满自己的区域，色差按面积再分配
+  const rawParts = splitFillParts(chosen, cut);
+  const partUnderlays = buildPartUnderlays(rawParts, cut, bg, inset);
+  const parts = rawParts.map((part) => {
+    const under = (partUnderlays[part.key] || []).map((f) => ({
+      ...f,
+      points: shift(f.points),
+      holes: f.holes.map((hole) => shift(hole)),
+    }));
+    return {
+      key: part.key,
+      name: part.name,
+      underlay: under.length,
+      fills: under.concat(part.fills.map(makeFill)),
+      outlines: part.fills.map((f) => outlineOf(makeFill(f))),
+    };
+  });
   // 06a–06e：按颜色 + 位置把铺底拆部件（拆错不致命，上层 clip 到 role:base 兜底）
-  const parts = splitFillParts(chosen, cut).map((part) => ({
-    key: part.key,
-    name: part.name,
-    fills: part.fills.map(makeFill),
-    outlines: part.fills.map((f) => outlineOf(makeFill(f))),
-  }));
-  if (underFills.length > 0) parts.unshift({ key: "underlay", name: "底", fills: underFills, outlines: [] });
   return {
     fills,
     outlines,
@@ -894,7 +998,7 @@ function paintBaseFromBitmap(cut, rect, opts) {
       colorCount,
       minArea,
       fills: fills.length,
-      parts: parts.map((p) => ({ key: p.key, name: p.name, fills: p.fills.length })),
+      parts: parts.map((p) => ({ key: p.key, name: p.name, fills: p.fills.length, underlay: p.underlay })),
       requestedFills: initialFills,
       candidateFills: candidates.length,
       droppedFills: (res.fills || []).length - fills.length,

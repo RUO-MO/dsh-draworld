@@ -72,10 +72,20 @@ if (!copied.paintLayers || copied.paintLayers.length < 14) throw new Error(`层�
 for (const role of ['base', 'line', 'shadow1', 'shadow2', 'highlight', 'sketch', 'lineColor', 'occlusion', 'lightblock', 'texture', 'iridescent', 'atmosphere', 'grade']) {
   if (!copied.paintLayers.some((l) => l.role === role)) throw new Error(`缺 role：${role}`);
 }
+for (const name of ['固有色-脸', '固有色-头发', '固有色-上装', '固有色-下装', '固有色-手', '固有色-道具']) {
+  if (!copied.paintLayers.some((l) => l.name === name)) throw new Error(`缺 06 部件：${name}`);
+}
+if (copied.metrics.meanColorDiff > 34) throw new Error(`06 色差没降下来：${copied.metrics.meanColorDiff}`);
 
 // 把工具产出的真实文档用宿主 rasterDoc 渲一张，检查 v3 层缓冲合成效果
 const { rasterDoc, encodePng } = await import('../pixels.js');
 const savedDoc = JSON.parse(fs.readFileSync(path.join(dir, 'doc.json'), 'utf8'));
+// 0.1.51 起笔迹按层分文件，直接读 doc.json 要先把 layers/*.json 并回来
+for (const layer of savedDoc.layers || []) {
+  if (!layer.file || (layer.strokes || []).length) continue;
+  const part = JSON.parse(fs.readFileSync(path.join(dir, layer.file), 'utf8'));
+  layer.strokes = part.strokes || [];
+}
 const previewSurf = await rasterDoc(savedDoc, { resolve: (f) => path.join(dir, f) });
 fs.writeFileSync('tools/layer-preview.png', encodePng(previewSurf.data, previewSurf.w, previewSurf.h));
 console.log('preview: tools/layer-preview.png');
@@ -89,6 +99,8 @@ const checked = await definition.execute({ action: 'check' });
 assertLossless(checked, 'check');
 console.log('check:', checked.ok, 'layers', checked.layers.length, 'baseCoveragePct', checked.baseCoveragePct, 'warnings', checked.warnings.length);
 if (!checked.ok || !checked.layers.length) throw new Error('check 没返回层自检');
+if (checked.baseCoveragePct < 85) throw new Error(`06 覆盖率没到 85：${checked.baseCoveragePct}`);
+if (checked.warnings.length) throw new Error(`还有自检警告：${checked.warnings.join(' / ')}`);
 
 // fix 应该识别出这是 paint 画布并拒绝描线补漏
 const fixed = await definition.execute({ action: 'fix' });
