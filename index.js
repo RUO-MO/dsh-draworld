@@ -252,7 +252,7 @@ const PROTOCOL = `你可以用 \`paint_canvas\` 在界面里的一块真画布�
 
 **最省事的复刻就两条命令**（不需要自己估坐标、算配色、找缺口）：
 - \`action=copy style=anime\`（或 lineart / flat / paint）：自动抽轮廓、按区域配主色、建「色块 / 线稿」两层，描线默认走三次贝塞尔拟合（长弧一条曲线走完，比磨圆更像手画），每根线按量出来的原线宽落笔，并顺带跑一次 compare，直接给出覆盖率；要粗细分层加 \`splitLines=true\`；
-  \`style=paint\` 是另一条路（0.1.42 起是**画师五步**，不是网格点彩）：① 铺底——k-means 并成 4~6 个大色区，用十几个**大色块 fill** 铺满剪影；② 塑形——沿**结构张量方向场**铺中大笔，顺形体走向、跨 2~4 格、宽而半透明；③ 过渡——只在明暗交界补中间色，冷暖两色从原图采；④ 收边——色阶边界落短硬笔；⑤ 点睛——最亮的几个点落小高光。默认建「铺底/塑形/过渡/收边/点睛」**5 层**，可单独显隐、单独重跑；总笔数默认 3000，要的是几百笔的笔法而不是几千笔的马赛克。\`paintStages="base,edge"\` 只跑其中几步；\`paintColors\` / \`paintBlocks\` 调铺底的色区数，\`paintStep\` 调笔距（默认 10）。paint 固定走宿主侧引擎（有面板也一样），回报里 \`computedBy\` 会写 host。
+  \`style=paint\` 是另一条路（0.1.43 起是**画师五步**，不是网格点彩）：① 铺底——k-means 并成 8 档大色，120 块**大色块 fill** 起铺（不足 95% 覆盖按面积补到 400 块，四边连通的白背景整块剔除）；② 塑形——沿 **RGB 结构张量**方向场铺中大笔，顺形体走向、跨 2~4 格、宽而半透明、带起收笔压感；③ 过渡——只在明暗交界补中间色，冷暖两色从原图采；④ 收边——色阶边界落短硬笔，ΔL 或色度过线才描；⑤ 点睛——最亮的几个点落小高光。默认建「铺底/塑形/过渡/收边/点睛」**5 层**，可单独显隐、单独重跑（重跑前自动 snapshot）；总笔数默认 2000，按 50/25/20/5 分给五步，要的是笔法而不是几千笔的马赛克。\`paintStages="base,edge"\` 只跑其中几步；\`paintColors\` / \`paintBlocks\` 调铺底色区，\`paintStep\` 调笔距（默认 10）。paint 固定走宿主侧引擎（有面板也一样），回报里 \`computedBy\` 写 host，\`paintStats\` 有估算覆盖率/场强/丢弃色块数。fix 的墨迹补漏不适用于彩稿。
 - \`action=fix target=90 maxRounds=3\`：只看最漏的几块自动补描，到达标或没得补就停，返回每轮数字；落在色块洞里（高光）的缺口会跳过，不会把高光涂掉。
 - \`action=fill x=… y=…\`：点一片区域就按 palette 填色（边界来自已有笔迹，也能手动给 color），不用一笔笔涂；区域里的洞（高光、瞳孔）会按轮廓嵌套挖掉不涂；
 - \`action=select rect=[x,y,w,h]\` 或 \`points=[[x,y]…]\`（套索）把落笔限制在选区里，\`clearSelection=true\` 取消；
@@ -2306,15 +2306,15 @@ export function apply(ctx, config = {}) {
           description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（默认）；paint 五步复刻——铺底（大色块 fill）→ 塑形（结构张量方向场的大笔触）→ 过渡（明暗交界补中间色）→ 收边（色阶边界短线）→ 点睛（小高光），默认建「铺底/塑形/过渡/收边/点睛」5 层；只在宿主侧算，有面板也一样。",
         },
         paintStep: { type: "number", description: "copy style=paint: 取样与笔距的基准（像素），默认 10。越小笔触越密，但塑形/过渡层会多。" },
-        maxStrokes: { type: "number", description: "copy style=paint: 总笔数上限，默认 3000。五步各有硬上限（塑形 200 / 过渡 320 / 收边 420 / 点睛 80，合计约 1000 笔），铺底色块另算。比 0.1.41 的 8000 小是故意的：这是画师的几百笔，不是点彩几千笔。" },
+        maxStrokes: { type: "number", description: "copy style=paint: 总笔数上限，默认 2000。预算真按它分：塑形 50% / 过渡 25% / 收边 20% / 点睛 5%，改大就是真变多（不再有 200 的硬顶）。" },
         paintStages: { type: "string", description: "copy style=paint: 只跑其中几步，逗号分隔 base,block,blend,edge,accent（默认五步都跑）。例如只补轮廓 \"base,edge\"；重跑某层前先清掉旧层。" },
-        paintColors: { type: "number", description: "copy style=paint: 铺底层并成几档大色，默认 6（4~8）。" },
-        paintBlocks: { type: "number", description: "copy style=paint: 铺底层最多几块色，默认 18（十几个多边形，不是几千笔）。" },
-        paintBaseMinArea: { type: "number", description: "copy style=paint: 铺底最小色块像素，默认画布面积/1500（1080×1440 约 1037）。" },
+        paintColors: { type: "number", description: "copy style=paint: 铺底层并成几档大色，默认 8（3~12）。中间调多给几档，脸/手/腰带才不会被并掉。" },
+        paintBlocks: { type: "number", description: "copy style=paint: 铺底初始块数，默认 120。不足 95% 覆盖率会按面积自动补，最多 400 块；白背景按四边连通域整块剔除。" },
+        paintBaseMinArea: { type: "number", description: "copy style=paint: 铺底最小色块像素，默认画布面积/6000（1080×1440 约 259）；脸、手、腰带这些中小色块要留下来。" },
         paintEdgeMinLength: { type: "number", description: "copy style=paint: 收边用色阶边界折线的最短长度，默认 24。" },
         paintEdgeMaxLines: { type: "number", description: "copy style=paint: 收边最多取几条色阶边界折线，默认 1800。" },
         paintPasses: { type: "number", description: "旧参数，已被 paintStages 取代：1 等价于 paintStages=\"base,block\"；保留兼容。" },
-        paintMinLum: { type: "number", description: "copy style=paint: 亮度达到这个值就当白底，默认 244。浅色衣袍调低一点（236）。" },
+        paintMinLum: { type: "number", description: "copy style=paint: 亮度达到这个值就当白底，默认 246。浅色衣袍调低一点（236）。" },
         lineart: { type: "boolean", description: "旧参数，paint 的「收边」已经是独立一层，不再额外叠线稿；保留兼容。" },
         colors: { type: "number", description: "copy / posterize / palette: 主色档数 2~12（copy 默认 6，posterize 默认 8）。彩稿要火、金、肤这些颜色都出来，给 10~12。" },
         minFill: { type: "number", description: "copy: 小于多少像素的闭合区域不填色，默认 320。" },
@@ -2793,7 +2793,11 @@ export function apply(ctx, config = {}) {
               const want = String(name || "").trim();
               const found = want ? docs.layer(want) : null;
               if (found && !found.locked && !found.image) {
-                if ((found.strokes || []).length > 0) docs.clear(found.id);
+                if ((found.strokes || []).length > 0) {
+                  // 重跑会覆盖这层：先留一版快照，手画的部分还能 restore 回来
+                  docs.snapshot(`重跑 ${want}`);
+                  docs.clear(found.id);
+                }
                 return found;
               }
               return docs.addLayer(want || undefined);
@@ -2808,7 +2812,14 @@ export function apply(ctx, config = {}) {
                     stage.fills.map((f) => ({ mode: "fill", color: f.color, size: 1, opacity: 1, points: f.points, holes: f.holes || [] })),
                     layer.id,
                   );
-                  created.push({ name: layer.name, kind: "fill", items: stage.fills.length, stage: stage.key });
+                  // 同色 2px 描边：把相邻色阶之间 1~2px 的白缝压掉
+                  if (Array.isArray(stage.outlines) && stage.outlines.length > 0) {
+                    await appendInChunks(
+                      stage.outlines.map((o) => ({ mode: "brush", color: o.color, size: o.size, opacity: o.opacity, brush: "hard", points: o.points })),
+                      layer.id,
+                    );
+                  }
+                  created.push({ name: layer.name, kind: "fill", items: stage.fills.length, outlines: stage.outlines ? stage.outlines.length : 0, stage: stage.key });
                 } else {
                   if (!Array.isArray(stage.strokes) || stage.strokes.length === 0) continue;
                   const layer = pickStageLayer(stage.name);
@@ -2894,7 +2905,7 @@ export function apply(ctx, config = {}) {
               }
             }
             // 自动验收，让模型不用再问一次
-            const cmp = await runPixelJob("compare", { rect: job.rect }, PIXEL_TIMEOUT_MS * 2, isPaint);
+            const cmp = await runPixelJob("compare", { rect: job.rect, paint: isPaint }, PIXEL_TIMEOUT_MS * 2, isPaint);
             const summary = created.map((c) => `${c.name}(${c.items})`).join(" + ") || "没有可画的内容";
             return {
               ok: true,
@@ -2918,10 +2929,12 @@ export function apply(ctx, config = {}) {
               computedBy: job.computedBy || null,
               metrics: cmp.ok ? cmp.metrics : null,
               hint: (isPaint
-                ? `五步复刻完成：${summary}。每层可单独显隐（action=layer layerOp=set visible=false）；只重跑某几步给 paintStages，比如 "base,block"。`
+                ? `五步复刻完成：${summary}；估算覆盖率 ${job.paintStats ? job.paintStats.coveragePct : "?"}%。每层可单独显隐（action=layer layerOp=set visible=false），只重跑某几步给 paintStages（如 "base,block"），重跑前会自动 snapshot。`
                 : `已按 ${style} 复刻：${summary}。`)
-                + (cmp.ok ? `覆盖率 ${cmp.metrics.coveragePct}%，多画 ${cmp.metrics.extraPct}%。` : "（验收没跑成，稍后 action=compare 再看）")
-                + (isPaint ? "缺口用 action=fix 补；想更细就给更小的 paintStep 重跑过渡/收边。" : "想补差距就 action=fix。"),
+                + (cmp.ok
+                  ? `验收覆盖率 ${cmp.metrics.coveragePct}%，多画 ${cmp.metrics.extraPct}%${cmp.metrics.meanColorDiff === null || cmp.metrics.meanColorDiff === undefined ? "" : `，平均色差 ${cmp.metrics.meanColorDiff}`}${cmp.metrics.meanDeltaE === undefined ? "" : `（ΔE≈${cmp.metrics.meanDeltaE}）`}。`
+                  : "（验收没跑成，稍后 action=compare 再看）")
+                + (isPaint ? "想更细就给更小的 paintStep 或更大的 maxStrokes；fix 的墨迹补漏不适用于彩稿。" : "想补差距就 action=fix。"),
             };
           }
           case "posterize": {
@@ -2982,6 +2995,15 @@ export function apply(ctx, config = {}) {
             };
           }
           case "fix": {
+            // paint 五步画布的「缺口」是彩稿覆盖/色差，不是墨迹漏描；
+            // 用 trace 往 5 层里补黑线只会画脏，直接让调用方去重跑对应层。
+            if (args.layer === undefined && docs.layer("铺底")) {
+              return {
+                ok: false,
+                revision: docs.revision,
+                error: "这是 paint 五步画布：fix 的墨迹补漏不适合彩稿。用 copy style=paint paintStages=... rect=... 局部重跑，或 action=compare 看覆盖率/色差。",
+              };
+            }
             const rect = parseRect(args.rect, docs.doc.width, docs.doc.height);
             const maxRounds = Math.max(1, Math.min(5, Math.round(Number(args.maxRounds) || 3)));
             const target = Math.max(30, Math.min(99, Number(args.target) || 90));

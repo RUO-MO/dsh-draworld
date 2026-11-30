@@ -2,6 +2,7 @@
 # 比 pixels.js 的等宽胶囊更接近面板里的真实笔刷。仅用于肉眼验笔法。
 import json
 import math
+import sys
 from PIL import Image, ImageDraw
 
 data = json.load(open('tools/lab-stages.json', encoding='utf-8'))
@@ -19,7 +20,10 @@ def norm(dx, dy):
     return dx / d, dy / d
 
 
+only = sys.argv[1] if len(sys.argv) > 1 else None
 for stage in data['stages']:
+    if only and stage['key'] != only:
+        continue
     if stage['kind'] == 'fill':
         layer = Image.new('RGBA', (W, H), (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
@@ -74,5 +78,5 @@ for stage in data['stages']:
             td.ellipse((p[0] - x0 - r, p[1] - y0 - r, p[0] - x0 + r, p[1] - y0 + r), fill=color + (alpha,))
         canvas.alpha_composite(tile, (x0, y0))
 
-canvas.convert('RGB').save('tools/lab-taper.png')
-print('tools/lab-taper.png')
+canvas.convert('RGB').save(f'tools/lab-taper-{only}.png' if only else 'tools/lab-taper.png')
+print('tools/lab-taper-' + (only or 'all') + '.png')  # 无参数时实际写 lab-taper.png

@@ -64,6 +64,7 @@ const copied = await definition.execute({
 console.log('copy:', copied.ok, 'computedBy', copied.computedBy, 'ms', Date.now() - t0);
 console.log('created:', JSON.stringify(copied.paintLayers));
 console.log('paintStats:', JSON.stringify(copied.paintStats && copied.paintStats.stages));
+console.log('metrics:', JSON.stringify({ coveragePct: copied.metrics && copied.metrics.coveragePct, meanColorDiff: copied.metrics && copied.metrics.meanColorDiff, meanDeltaE: copied.metrics && copied.metrics.meanDeltaE }));
 if (!copied.ok) throw new Error(copied.error);
 assertLossless(copied, 'copy');
 if (copied.computedBy !== 'host') throw new Error('computedBy 不是 host');
@@ -72,6 +73,11 @@ if (!copied.paintLayers || copied.paintLayers.length !== 5) throw new Error('不
 const viewed = await definition.execute({ action: 'view' });
 assertLossless(viewed, 'view');
 console.log('view:', viewed.ok, 'layers', viewed.layersSummary.length, 'preview', Boolean(viewed.preview));
+
+// fix 应该识别出这是 paint 画布并拒绝描线补漏
+const fixed = await definition.execute({ action: 'fix' });
+console.log('fix:', fixed.ok, (fixed.error || '').slice(0, 40));
+if (fixed.ok) throw new Error('fix 不该在 paint 画布上描线');
 
 // 只跑两步：五步开关生效
 const partial = await definition.execute({ action: 'copy', style: 'paint', paintStages: 'base,accent', maxStrokes: 1000 });

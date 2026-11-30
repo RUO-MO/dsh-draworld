@@ -22,7 +22,7 @@ const out = await runHeadless('copy', {
   style: 'paint',
   layer: 'ref',
   paintStep: 10,
-  maxStrokes: 3000,
+  maxStrokes: 2000,
   paintStages: 'base,block,blend,edge,accent',
 }, doc, resolve);
 console.log('ok', out.ok, 'total', out.paint, 'ms', Date.now() - t0);
