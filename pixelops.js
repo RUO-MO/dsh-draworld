@@ -473,6 +473,179 @@ function paintFlowPath(field, w, h, x, y, length, angle, count) {
   return pts;
 }
 
+/**
+ * 真正的「刷一笔」：从 (sx,sy) 顺着方向场走，一次一步，
+ * 走到「色差超阈值 / 出主体 / 出画」才收笔，颜色取全程平均。
+ * 和 paintFlowPath 的区别：长度不是给定的，是走出来的；一根笔不跨色区。
+ */
+function traceFlowStroke(cut, field, bgMask, sx, sy, opts = {}) {
+  const { w, h, data } = cut;
+  const stepLen = Math.max(1.5, Number(opts.stepLen) || 3);
+  const maxLen = Math.max(12, Number(opts.maxLen) || 200);
+  const minLen = Math.max(6, Number(opts.minLen) || 16);
+  const tol = opts.tol === undefined ? 24 : Number(opts.tol);
+  const maxTurn = opts.maxTurn === undefined ? 0.2 : Number(opts.maxTurn);
+  const cohCut = opts.coherenceCut === undefined ? 0.12 : Number(opts.coherenceCut);
+
+  const px = (x, y) => {
+    const xi = Math.max(0, Math.min(w - 1, Math.round(x)));
+    const yi = Math.max(0, Math.min(h - 1, Math.round(y)));
+    return (yi * w + xi) * 4;
+  };
+  const isBg = (x, y) => {
+    const i = px(x, y);
+    return data[i + 3] < 24 || bgMask[(i / 4) | 0] === 1;
+  };
+  // 3×3 均值，压掉噪点导致的误收笔
+  const sample = (x, y) => {
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let dy = -1; dy <= 1; dy += 1) {
+      for (let dx = -1; dx <= 1; dx += 1) {
+        const i = px(x + dx, y + dy);
+        if (data[i + 3] < 24) continue;
+        r += data[i]; g += data[i + 1]; b += data[i + 2]; n += 1;
+      }
+    }
+    return n ? [r / n, g / n, b / n] : null;
+  };
+
+  if (isBg(sx, sy)) return null;
+  const first = sample(sx, sy);
+  if (!first) return null;
+  const f0 = sampleField(field, sx, sy);
+  let angle = Number.isFinite(opts.angle) ? opts.angle : f0.coh >= cohCut ? f0.angle : Number(opts.fallbackAngle) || 0;
+  const anchor = first.slice();
+  const pts = [[sx, sy]];
+  const colors = [first];
+  let x = sx;
+  let y = sy;
+  let len = 0;
+  let turnSum = 0;
+  while (len < maxLen) {
+    const f = sampleField(field, x, y);
+    if (f.coh >= cohCut) {
+      const next = clampTurn(angle, f.angle, maxTurn);
+      turnSum += Math.abs(((next - angle + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI);
+      angle = next;
+    }
+    x += Math.cos(angle) * stepLen;
+    y += Math.sin(angle) * stepLen;
+    len += stepLen;
+    if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) break;
+    if (isBg(x, y)) break;
+    // 走出本档明暗就收笔：不然会一路刷到交界上，把两种颜色平均成灰
+    if (opts.toneAt && opts.toneMin !== undefined) {
+      const t = opts.toneAt(x, y) + (Number(opts.toneBias) || 0);
+      if (t < opts.toneMin || t >= opts.toneMax) break;
+    }
+    const c = sample(x, y);
+    if (!c) break;
+    const d = Math.abs(c[0] - anchor[0]) + Math.abs(c[1] - anchor[1]) + Math.abs(c[2] - anchor[2]);
+    if (d > tol) break;
+    pts.push([x, y]);
+    colors.push(c);
+    // 锚色慢速跟随：允许在一根笔里渐变，但不允许突变
+    anchor[0] += (c[0] - anchor[0]) * 0.1;
+    anchor[1] += (c[1] - anchor[1]) * 0.1;
+    anchor[2] += (c[2] - anchor[2]) * 0.1;
+  }
+  const actual = (pts.length - 1) * stepLen;
+  if (actual < minLen) return null;
+  // 转太多次的是绕圈，不是刷
+  if (turnSum > Math.PI * 1.6) return null;
+  const acc = [0, 0, 0];
+  for (const c of colors) {
+    acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2];
+  }
+  const avg = [acc[0] / colors.length, acc[1] / colors.length, acc[2] / colors.length];
+  // 压感：起笔轻、中段实、收笔提起来
+  const n = pts.length;
+  const points = pts.map((p, i) => {
+    const t = n <= 1 ? 0.5 : i / (n - 1);
+    const taper = 0.34 + 0.66 * Math.sin(Math.min(1, t * 1.12) * Math.PI * 0.94);
+    return [Math.round(p[0]), Math.round(p[1]), Number(taper.toFixed(3))];
+  });
+  return { points, avg, length: actual };
+}
+
+/**
+ * 长笔铺一层：撒种子 → 顺着形走 → 记下已覆盖，避免同一块反复刷。
+ * 笔不排成网格，落点由覆盖率决定，所以没有行列感。
+ */
+function flowPaintLayer(cut, field, bgMask, opts = {}) {
+  const { w, h } = cut;
+  const width = Math.max(1.5, Number(opts.width) || 10);
+  const rnd = opts.rnd || Math.random;
+  const target = Math.max(1, Math.round(Number(opts.target) || 300));
+  const maxLen = Math.max(20, Number(opts.maxLen) || Math.round(Math.min(w, h) * 0.2));
+  const minLen = Math.max(8, Number(opts.minLen) || width * 1.2);
+  const tol = opts.tol === undefined ? 24 : Number(opts.tol);
+  const toneAt = opts.toneAt || (() => 0);
+  const toneMin = opts.toneMin === undefined ? -1e9 : Number(opts.toneMin);
+  const toneMax = opts.toneMax === undefined ? 1e9 : Number(opts.toneMax);
+  const toneBias = Number(opts.toneBias) || 0;
+  const accept = opts.accept;
+
+  // 覆盖图：半径按笔宽，笔与笔之间留一点透气的缝
+  // 传了 sharedCover 就复用它——几档暗部共用一张图，同一块只刷一遍，不会叠成灰
+  const cover = opts.sharedCover || new Uint8Array(w * h);
+  const mark = (pts, radius) => {
+    const r = Math.max(1.2, radius);
+    const rr = Math.ceil(r);
+    const r2 = r * r;
+    for (const p of pts) {
+      const cx = Math.round(p[0]);
+      const cy = Math.round(p[1]);
+      for (let dy = -rr; dy <= rr; dy += 1) {
+        const yy = cy + dy;
+        if (yy < 0 || yy >= h) continue;
+        const row = yy * w;
+        for (let dx = -rr; dx <= rr; dx += 1) {
+          if (dx * dx + dy * dy > r2) continue;
+          const xx = cx + dx;
+          if (xx < 0 || xx >= w) continue;
+          cover[row + xx] = 1;
+        }
+      }
+    }
+  };
+  const isCovered = (x, y) => {
+    const xi = Math.round(x);
+    const yi = Math.round(y);
+    if (xi < 0 || yi < 0 || xi >= w || yi >= h) return true;
+    return cover[yi * w + xi] === 1;
+  };
+
+  const strokes = [];
+  // 种子尝试太多次说明这块已经刷满了，提前收
+  const attempts = Math.max(200, target * 40);
+  for (let tries = 0; tries < attempts && strokes.length < target; tries += 1) {
+    const sx = rnd() * w;
+    const sy = rnd() * h;
+    const xi = Math.min(w - 1, Math.round(sx));
+    const yi = Math.min(h - 1, Math.round(sy));
+    if (bgMask[yi * w + xi]) continue;
+    if (isCovered(sx, sy)) continue;
+    const tone = toneAt(sx, sy) + toneBias;
+    if (tone < toneMin || tone >= toneMax) continue;
+    if (accept && !accept(sx, sy)) continue;
+    const traced = traceFlowStroke(cut, field, bgMask, sx, sy, {
+      stepLen: Math.max(1.5, width * 0.35),
+      maxLen,
+      minLen,
+      tol,
+      toneAt,
+      toneMin,
+      toneMax,
+      toneBias,
+    });
+    if (!traced) continue;
+    strokes.push(traced);
+    mark(traced.points, width * 0.42);
+  }
+  return strokes;
+}
+
 function hexToRgb(hex) {
   const s = String(hex || "").replace("#", "");
   return [parseInt(s.slice(0, 2), 16) || 0, parseInt(s.slice(2, 4), 16) || 0, parseInt(s.slice(4, 6), 16) || 0];
@@ -942,12 +1115,13 @@ function lightenHex(hex, t) {
  */
 function paintBaseFromBitmap(cut, rect, opts) {
   const { w, h, data } = cut;
-  const colorCount = Math.max(3, Math.min(12, Math.round(Number(opts.baseColors) || 8)));
-  // 默认先取 120 块；不够 95% 覆盖率就按面积继续补，上限 400
-  const initialFills = Math.max(8, Math.min(400, Math.round(Number(opts.baseFills) || 120)));
-  const hardCap = Math.min(400, Math.max(initialFills, 400));
-  const minArea = Math.max(8, Math.round(Number(opts.baseMinArea) || (w * h) / 6000));
+  const colorCount = Math.max(3, Math.min(16, Math.round(Number(opts.baseColors) || 12)));
+  // 默认先取 220 块；不够 95% 覆盖率就按面积继续补，上限 800
+  const initialFills = Math.max(8, Math.min(800, Math.round(Number(opts.baseFills) || 220)));
+  const hardCap = Math.min(800, Math.max(initialFills, 800));
+  const minArea = Math.max(8, Math.round(Number(opts.baseMinArea) || (w * h) / 12000));
   const inset = Math.max(0, opts.inset === undefined ? 1.2 : (Number(opts.inset) || 0));
+  const bg = opts.bgMask || whiteBackgroundMask(cut);
   const res = posterizeFills(cut.data, w, h, {
     colors: colorCount,
     minArea,
@@ -958,16 +1132,18 @@ function paintBaseFromBitmap(cut, rect, opts) {
     lines: opts.wantEdge === true,
     minLength: Number(opts.edgeMinLength) || 24,
     maxLines: Math.max(1, Number(opts.edgeMaxLines) || 1800),
+    // 白底不参与调色板聚类，否则会占走色位、并把灰阶混成灰紫
+    bgMask: bg,
   });
-  const bg = opts.bgMask || whiteBackgroundMask(cut);
   const isBackgroundFill = (fill) => {
-    if (hexLum(fill.color) < 248) return false;
+    // 只看位置：调色板已经不含白，背景像素会被并到最亮的那个色，
+    // 再靠颜色阈值判断就漏了，所以按「质心/顶点是否落在背景 mask 上」判。
     const [cx, cy] = polygonCentroid(fill.points);
     const at = (x, y) => bg[Math.max(0, Math.min(h - 1, Math.round(y))) * w + Math.max(0, Math.min(w - 1, Math.round(x)))];
     if (at(cx, cy)) return true;
     let onBg = 0;
     for (const p of fill.points) if (at(p[0], p[1])) onBg += 1;
-    return onBg / Math.max(1, fill.points.length) > 0.8;
+    return onBg / Math.max(1, fill.points.length) > 0.6;
   };
   let subjectPixels = 0;
   for (let p = 0, i = 0; p < w * h; p += 1, i += 4) {
@@ -1020,6 +1196,9 @@ function paintBaseFromBitmap(cut, rect, opts) {
       outlines: part.fills.map((f) => outlineOf(makeFill(f))),
     };
   });
+  // 脸和手放最上层：部件分割是启发式的，头发/衣料偶尔会分到大块压在脸上
+  const zOrder = { hair: 0, top: 1, bottom: 2, prop: 3, hand: 4, face: 5 };
+  parts.sort((a, b) => (zOrder[a.key] === undefined ? 9 : zOrder[a.key]) - (zOrder[b.key] === undefined ? 9 : zOrder[b.key]));
   // 06a–06e：按颜色 + 位置把铺底拆部件（拆错不致命，上层 clip 到 role:base 兜底）
   return {
     fills,
@@ -1138,6 +1317,8 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
   };
   const field = buildDirectionField(cut, Math.max(8, Math.round(step * 1.0)));
   const bgMask = whiteBackgroundMask(cut);
+  // 暗部/过渡共用一张覆盖图：同一块地方只刷一遍，multiply 不会叠成灰
+  const paintCover = new Uint8Array(w * h);
   const stages = [];
   // 预算真正跟着 maxStrokes 走（不再有常量硬顶）
   const caps = {
@@ -1180,97 +1361,90 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
     });
   }
 
-  // ② 一级暗部：按 tone map 拆 3 级，每级独立笔压/笔宽
+  // ② 一级暗部：按 tone map 拆 3 级；每级落「沿形体长刷」，不再铺网格短棒
+  //    三档 + 过渡共用一张覆盖图：一块地方只刷一遍，避免 multiply 叠四层把颜色叠灰
   if (enabled.has("block")) {
-    const gap = Math.max(10, Math.round(Math.min(w, h) / 70));
-    const cands = [];
-    const cx0 = w / 2;
-    const cy0 = h / 2;
-    for (let y = gap * 0.5; y < h; y += gap) {
-      for (let x = gap * 0.5; x < w; x += gap) {
-        const px = x + (rnd() - 0.5) * gap * 0.4;
-        const py = y + (rnd() - 0.5) * gap * 0.4;
-        const s = paintSample(data, w, h, px, py, gap * 0.9, whiteCut);
-        if (!s) continue;
-        if (bgMask[Math.max(0, Math.min(h - 1, Math.round(py))) * w + Math.max(0, Math.min(w - 1, Math.round(px)))]) continue;
-        if (s.inkFrac < 0.1) continue;
-        if (s.whiteFrac > 0.95) continue;
-        const tone = toneAt(px, py);
-        if (tone > -4) continue;
-        const f = sampleField(field, px, py);
-        const centerWeight = 1 - 0.35 * Math.hypot((px - cx0) / (w / 2), (py - cy0) / (h / 2));
-        cands.push({ x: px, y: py, s, f, tone, score: 1 + f.mag * 0.12 + s.inkFrac * 8 + centerWeight });
-      }
-    }
+    const minSide = Math.min(w, h);
     const bands = [
-      { key: "block1", name: "一级暗部-浅", from: -4, to: -13, weight: 0.36, wMul: 1.3, lift: 0.42, opacity: [0.24, 0.12], minSize: 0.35 },
-      { key: "block2", name: "一级暗部-中", from: -13, to: -28, weight: 0.36, wMul: 1.0, lift: 0.3, opacity: [0.32, 0.13], minSize: 0.35 },
-      { key: "block3", name: "一级暗部-深", from: -28, to: -999, weight: 0.28, wMul: 0.72, lift: 0.18, opacity: [0.4, 0.15], minSize: 0.3 },
+      { key: "block3", name: "一级暗部-深", from: -28, to: -999, weight: 0.28, wMul: 0.78, lift: 0.1, opacity: [0.46, 0.16], minSize: 0.3, len: 0.18 },
+      { key: "block2", name: "一级暗部-中", from: -13, to: -28, weight: 0.36, wMul: 1.0, lift: 0.18, opacity: [0.34, 0.13], minSize: 0.35, len: 0.22 },
+      { key: "block1", name: "一级暗部-浅", from: -4, to: -13, weight: 0.36, wMul: 1.15, lift: 0.26, opacity: [0.26, 0.12], minSize: 0.35, len: 0.24 },
     ];
     for (const band of bands) {
-      const pool = cands.filter((c) => c.tone < band.from && c.tone >= band.to);
-      const cap = Math.max(10, Math.round(caps.block * band.weight));
-      const picked = pickWeighted(pool, cap, w, h);
-      const strokes = picked.map((c) => {
-        const width = Math.max(5, gap * band.wMul * (1.1 + 0.25 * rnd()));
-        const len = width * (1.8 + 0.8 * rnd());
-        const count = Math.max(5, Math.min(14, Math.round(len / 6)));
-        const pts = trimOnWhite(paintFlowPath(field, w, h, c.x, c.y, len, c.f.angle, count), data, w, h);
-        if (pts.length < 2) return null;
-        return {
-          color: lightenHex(c.s.inkHex, band.lift),
-          size: Number(width.toFixed(2)),
-          opacity: Number((band.opacity[0] + band.opacity[1] * rnd()).toFixed(2)),
-          points: toCanvas(pts, rect),
-        };
-      }).filter(Boolean);
-      linkStrokes(strokes, Math.max(40, gap * 2.5));
+      const width = Math.max(4, (minSide / 110) * band.wMul);
+      const traced = flowPaintLayer(cut, field, bgMask, {
+        width,
+        target: Math.max(24, Math.round(caps.block * band.weight * 0.6)),
+        maxLen: minSide * band.len,
+        minLen: width * 1.5,
+        tol: 26,
+        toneAt,
+        toneMin: band.to,
+        toneMax: band.from,
+        sharedCover: paintCover,
+        rnd,
+      });
+      // 这一档被上一档占满时，补一个空层会让面板多出一行没笔的组，直接跳过
+      if (!traced.length) continue;
+      const strokes = traced.map((t) => ({
+        color: lightenHex(rgbHex(t.avg[0], t.avg[1], t.avg[2]), band.lift),
+        size: Number((width * (0.9 + 0.2 * rnd())).toFixed(2)),
+        opacity: Number((band.opacity[0] + band.opacity[1] * rnd()).toFixed(2)),
+        points: toCanvas(t.points, rect),
+      }));
       strokes.sort((a, b) => hexLum(b.color) - hexLum(a.color));
-      stages.push({ key: band.key, name: band.name, kind: "brush", brush: "hard", taper: true, minSize: band.minSize, strokes, stats: { items: strokes.length, strokes: strokes.length, candidates: pool.length, from: band.from, to: band.to } });
+      stages.push({
+        key: band.key,
+        name: band.name,
+        kind: "brush",
+        brush: "hard",
+        taper: true,
+        minSize: band.minSize,
+        strokes,
+        stats: {
+          items: strokes.length,
+          strokes: strokes.length,
+          from: band.from,
+          to: band.to,
+          width: Number(width.toFixed(1)),
+          avgLen: Math.round(traced.reduce((n, t) => n + t.length, 0) / Math.max(1, traced.length)),
+        },
+      });
     }
   }
 
-  // ③ 过渡：明暗交界补中间色，冷暖从原图采
+  // ③ 过渡：沿形体刷中间色，冷暖都从原图取
   if (enabled.has("blend")) {
-    const cap = caps.blend;
-    const gap = Math.max(6, Math.round(step * 0.9));
-    const cands = [];
-    for (let y = gap * 0.5; y < h; y += gap) {
-      for (let x = gap * 0.5; x < w; x += gap) {
-        const px = x + (rnd() - 0.5) * gap * 0.5;
-        const py = y + (rnd() - 0.5) * gap * 0.5;
-        const s = paintSample(data, w, h, px, py, gap * 0.8, whiteCut);
-        if (!s || s.inkFrac < 0.08) continue;
-        if (bgMask[Math.max(0, Math.min(h - 1, Math.round(py))) * w + Math.max(0, Math.min(w - 1, Math.round(px)))]) continue;
-        if (s.whiteFrac > 0.9) continue;
-        const f = sampleField(field, px, py);
-        if (f.mag < 6) continue;
-        if (toneAt(px, py) > -8) continue; // 二级暗部只补更深的交界
-        const ox = Math.cos(f.angle) * gap * 1.4;
-        const oy = Math.sin(f.angle) * gap * 1.4;
-        const flip = ((x / gap | 0) + (y / gap | 0)) % 2 === 0;
-        const s2 = paintSample(data, w, h, px + (flip ? ox : -ox), py + (flip ? oy : -oy), gap * 0.65, whiteCut);
-        // 对侧取色必须真的是形体色；取到白底就退回本格色，不落白笔
-        const warm = s2 && s2.inkN > 0 && s2.whiteFrac < 0.15 ? s2 : s;
-        cands.push({ x: px, y: py, s: flip ? s : warm, f, score: 1 + f.mag * 0.1 + s.inkFrac });
-      }
-    }
-    const picked = pickWeighted(cands, cap, w, h);
-    const strokes = picked.map((c) => {
-      const width = Math.max(3, gap * (0.7 + 0.25 * rnd()));
-      const len = width * (1.8 + 0.9 * rnd());
-      const pts = trimOnWhite(paintFlowPath(field, w, h, c.x, c.y, len, c.f.angle, 4), data, w, h);
-      if (pts.length < 2) return null;
-      return {
-        color: lightenHex(c.s.inkHex, 0.28),
-        size: Number(width.toFixed(2)),
-        opacity: Number((0.35 + 0.18 * rnd()).toFixed(2)),
-        points: toCanvas(pts, rect),
-      };
-    }).filter(Boolean);
-    linkStrokes(strokes, Math.max(32, gap * 2));
+    const minSide = Math.min(w, h);
+    const width = Math.max(2.5, step * 0.45);
+    const traced = flowPaintLayer(cut, field, bgMask, {
+      width,
+      target: Math.max(30, Math.round(caps.blend * 0.7)),
+      maxLen: minSide * 0.16,
+      minLen: width * 1.6,
+      tol: 18,
+      toneAt,
+      toneMax: -8,
+      sharedCover: paintCover,
+      rnd,
+    });
+    const strokes = traced.map((t) => ({
+      color: lightenHex(rgbHex(t.avg[0], t.avg[1], t.avg[2]), 0.18),
+      size: Number(width.toFixed(2)),
+      opacity: Number((0.38 + 0.16 * rnd()).toFixed(2)),
+      points: toCanvas(t.points, rect),
+    }));
     strokes.sort((a, b) => hexLum(b.color) - hexLum(a.color));
-    stages.push({ key: "blend", name: "二级暗部", kind: "brush", brush: "softround", taper: true, minSize: 0.45, strokes, stats: { items: strokes.length, strokes: strokes.length, candidates: cands.length } });
+    stages.push({
+      key: "blend",
+      name: "二级暗部",
+      kind: "brush",
+      brush: "softround",
+      taper: true,
+      minSize: 0.45,
+      strokes,
+      stats: { items: strokes.length, strokes: strokes.length, avgLen: Math.round(traced.reduce((n, t) => n + t.length, 0) / Math.max(1, traced.length)) },
+    });
   }
 
   // ④ 收边：色阶边界 → 沿切线的短硬笔；ΔL 或 Δchroma 任一过线就描
@@ -1311,7 +1485,9 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
               const ca = chromaOf(a.rgb[0], a.rgb[1], a.rgb[2]);
               const cb = chromaOf(b.rgb[0], b.rgb[1], b.rgb[2]);
               const dC = Math.hypot(ca[0] - cb[0], ca[1] - cb[1]);
-              if (dL >= 6 || dC >= 10) items.push({ lx, ly, angle, s, a, b });
+              // 两侧都是亮面（发光、白布内部）不描线：那不是形体边界，是亮度渐变
+              const glow = a.lum > 232 && b.lum > 232;
+              if (!glow && (dL >= 10 || dC >= 13)) items.push({ lx, ly, angle, s, a, b });
             }
           }
           carry += gap;
@@ -1337,8 +1513,8 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         const sa = Math.sin(it.angle + jitter);
         strokes.push({
           color: rgbHex(color[0], color[1], color[2]),
-          size: Number((1.4 + rnd() * 1).toFixed(2)),
-          opacity: Number((0.72 + 0.18 * rnd()).toFixed(2)),
+          size: Number((1.1 + rnd() * 0.8).toFixed(2)),
+          opacity: Number((0.7 + 0.2 * rnd()).toFixed(2)),
           points: [
             [Math.round(rect.x + it.lx - ca * half), Math.round(rect.y + it.ly - sa * half)],
             [Math.round(rect.x + it.lx + ca * half), Math.round(rect.y + it.ly + sa * half)],
@@ -1364,6 +1540,8 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
         const contrast = s.inkMaxLum - s.minLum;
         const score = s.inkMaxLum - 140 + contrast * 0.6;
         if (s.inkMaxLum < 170 || contrast < 30 || score < 40) continue;
+        // 已经在纯白上的地方不再叠高光，screen 会把整块烧成一坨死白
+        if (s.inkBright && s.inkBright[0] > 252 && s.inkBright[1] > 252 && s.inkBright[2] > 252 && s.inkFrac > 0.5) continue;
         if (toneAt(x, y) < 6) continue; // 高光只点比固有色亮的地方
         cands.push({ x, y, s, score });
       }
@@ -1381,8 +1559,8 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
       chosen.push(cand);
       strokes.push({
         color: rgbHex(cand.s.inkBright[0], cand.s.inkBright[1], cand.s.inkBright[2]),
-        size: Number((1.6 + rnd() * 1.8).toFixed(2)),
-        opacity: Number((0.8 + 0.15 * rnd()).toFixed(2)),
+        size: Number((1.4 + rnd() * 1.4).toFixed(2)),
+        opacity: Number((0.5 + 0.2 * rnd()).toFixed(2)),
         points: toCanvas(pts, rect),
       });
     }
@@ -1409,16 +1587,20 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
 
   // 04 线稿上色：复用 03 的线形，颜色取原图；渲染时 clip 到 03、锁定透明像素
   if (enabled.has("lineColor") && edgeStage && edgeStage.strokes.length > 0) {
-    const strokes = edgeStage.strokes.slice(0, 600).map((line) => {
+    const strokes = [];
+    for (const line of edgeStage.strokes) {
+      if (strokes.length >= 600) break;
       const mid = line.points[Math.floor(line.points.length / 2)];
       const samp = paintSample(data, w, h, mid[0] - rect.x, mid[1] - rect.y, 3, whiteCut);
-      return {
-        color: samp ? samp.inkHex : line.color,
+      // 取到白就别描——白线在亮面上只会变成一撮米粒
+      if (!samp || samp.lum > 236) continue;
+      strokes.push({
+        color: samp.inkHex,
         size: Number((line.size * 1.5 + 1).toFixed(2)),
         opacity: 0.9,
         points: line.points,
-      };
-    });
+      });
+    }
     stages.push({ key: "lineColor", name: "线稿上色", kind: "brush", brush: "liner", clipTo: "role:line", lockAlpha: true, strokes, stats: { items: strokes.length, strokes: strokes.length } });
   }
 

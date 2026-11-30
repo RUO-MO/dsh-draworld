@@ -698,14 +698,17 @@ export function pathPointWidths(mask, w, h, path, dist, cap = 0) {
   return out;
 }
 
-export function kmeansColors(data, k, stepPx = 2) {
+export function kmeansColors(data, k, stepPx = 2, mask = null) {
   const samples = [];
   for (let i = 0; i < data.length; i += 4 * stepPx) {
-    if (data[i + 3] < 16) continue;
+    // 真正的半透明边缘（alpha 很低）是抗锯齿混色，不是画面真实颜色
+    if (data[i + 3] < 200) continue;
+    // mask 里的像素不参与聚类：白底会白占色位，还会和白灰混出脏色
+    if (mask && mask[i >> 2]) continue;
     samples.push([data[i], data[i + 1], data[i + 2]]);
   }
   if (samples.length === 0) throw new Error("这块区域里没有不透明的像素");
-  const kk = Math.max(2, Math.min(12, Math.round(k)));
+  const kk = Math.max(2, Math.min(16, Math.round(k)));
   const buckets = new Map();
   for (const s of samples) {
     const key = ((s[0] >> 3) << 10) | ((s[1] >> 3) << 5) | (s[2] >> 3);
@@ -780,12 +783,12 @@ function bboxOf(pts) {
  * opts.lines=true 时再把色块之间的边界trace成线稿。
  */
 export function posterizeFills(imageData, w, h, opts = {}) {
-  const k = Math.max(2, Math.min(12, Math.round(Number(opts.colors) || 8)));
+  const k = Math.max(2, Math.min(16, Math.round(Number(opts.colors) || 8)));
   const minArea = Math.max(4, Number(opts.minArea) || Math.round((w * h) / 4000));
   const tolerance = Math.max(0.5, Number(opts.tolerance) || 1.2);
   const maxFills = Math.max(1, Number(opts.maxFills) || 1600);
   const thinKeep = Math.max(0, Number(opts.thinKeep) || 30);
-  const palette = kmeansColors(imageData, k, Math.max(1, Math.round(Number(opts.sampleStep) || 3)));
+  const palette = kmeansColors(imageData, k, Math.max(1, Math.round(Number(opts.sampleStep) || 3)), opts.bgMask || null);
   const pal = palette.map((p) => p.rgb);
   const idx = new Uint8Array(w * h).fill(255);
   for (let p = 0; p < w * h; p += 1) {
