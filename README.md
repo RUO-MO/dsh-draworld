@@ -218,25 +218,13 @@ https://github.com/RUO-MO/dsh-draworld
 
 **复刻只要一条命令**（不用自己拼 copy / trace / compare / fix）：
 
-DSH 输入框里直接打（推荐，最快，不进模型消息）：
-
-```
-[把参考图拖进输入框] /rep          ← 最顺手的用法：图 + 一条命令，不用记路径
-/replicate "D:\DATA\参考图.png"
-/rep "D:\DATA\参考图.png" --style paint --strokes 6000
-```
-
-`/replicate`、`/rep` 都声明了 `input.attachments`，所以**附件不会被拒**：只带附件、不带路径时，命令自己把附件读出来落成 `attachments/paste-*.png` 再复刻。路径和附件同时给时以路径为准。
-
-命令行等价：
+让模型调 `paint_canvas action=replicate path="D:\ref\xxx.png"`，或者自己跑 CLI：
 
 ```
 node tools/replicate.mjs --ref 参考图.png --out 成品.png --target 0.95 --formats png,svg,pngs
 ```
 
-或让模型调 `paint_canvas action=replicate path="D:\ref\xxx.png"`。
-
-`/replicate` 的参数：`--style paint|flat|lineart|anime`、`--strokes N`、`--step N`、`--target 0.95`（自动加笔/缩 step 收敛）、`--rounds N`、`--rect x,y,w,h`（只复刻局部）、`--autofix`、`--no-check`。CLI 还有 `--formats png,svg,pngs`。路径带空格加引号，不加引号也会整段拼成一条路径。
+CLI 参数：`--ref`、`--style paint|flat|lineart|anime`、`--strokes N`、`--step N`、`--target 0.95`（自动加笔/缩 step 收敛）、`--rounds N`、`--rect x,y,w,h`（只复刻局部）、`--autofix`、`--no-check`、`--formats png,svg,pngs`。路径带空格加引号。
 
 它一次跑完：按图建画布 → 参考图压成最底图片层 → **判型** → 对应管线 → 关层自检 → diff，打印一份报告（判型依据、层数、笔数、整幅/墨迹两种覆盖率、ΔE、下一步建议）。
 
@@ -343,6 +331,8 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.1.55**：取消输入框斜杠命令 `/replicate` / `/rep`。命令面不进模型消息，跑完模型完全不知道发生了什么，接着想改图还得重新解释一遍；附件那条路也只在命令面上有，反而多一层。现在入口只剩两个：模型调 `paint_canvas action=replicate`（人在同一个会话里能继续对话改图），或 CLI `tools/replicate.mjs`（不依赖宿主）。`index.js` 里 `ctx.inject(["commands"])` / `commands.register` / 附件 readImage 那段全删，`tools/command-test.mjs` 一并删除。
+
 **0.1.54**：去掉 PS 验证负担——删除 `psd-check.py` / `verify-0151.mjs` 和 README 里的 psd-tools/Photoshop 验证说明；`export format=all` 不再含 PSD（只出 PNG/SVG/PNG 序列）；`psd` 仅保留显式兼容，不验证、不再作为交付路径。
 
 **0.1.53**：06 高光补洞——对每个部件做二值闭运算（手 7px、其余 5px），把部件内部的小白洞（高光/反光）并进 underlay，大背景洞保留；06 覆盖 86.7% → **97.9%**，`meanColorDiff` 32.3 → **32.1**，`meanDeltaE` 保持 12.6，自检 0 警告。
