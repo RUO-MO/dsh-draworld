@@ -2142,7 +2142,35 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
         minLen: 3,
         tol: 22,
       });
-      if (!traced) continue;
+      // 追踪失败不等于这个暗脊不存在：五官（眼线/眉毛/唇线/鼻影）本来就是
+      // 又细又短的短脊，方向场在那里几乎没有连贯性，`traceFlowStroke` 的
+      // minLen/tol 会直接把它判成「没东西」。实测五官区有 162 个皮肤上的暗脊候选，
+      // 但这一轮只画出了 7 笔——绝大部分就死在这里。
+      // 所以补一条兜底：追踪失败时就把这个点本身落成一小段短笔（沿最暗方向，
+      // 长度 2~3px），让它至少能把「这一小块比周围暗」这个事实留在画面上。
+      let pts = traced ? traced.points : null;
+      if (!pts) {
+        // 用 4 邻域里最暗的方向定一小段；都没明显更暗就照着水平方向
+        let bestDir = 0;
+        let bestL = Infinity;
+        for (let a = 0; a < 8; a += 1) {
+          const th = (a / 8) * Math.PI * 2;
+          const sx = c.x + Math.cos(th) * 2;
+          const sy = c.y + Math.sin(th) * 2;
+          if (sx < 1 || sy < 1 || sx >= w - 1 || sy >= h - 1) continue;
+          const si = (Math.round(sy) * w + Math.round(sx)) * 4;
+          const sl = rgbLum(data[si], data[si + 1], data[si + 2]);
+          if (sl < bestL) { bestL = sl; bestDir = th; }
+        }
+        const half = 2.2;
+        const a = [c.x - Math.cos(bestDir) * half, c.y - Math.sin(bestDir) * half];
+        const b = [c.x + Math.cos(bestDir) * half, c.y + Math.sin(bestDir) * half];
+        pts = [
+          [Math.round(a[0]), Math.round(a[1]), 0.45],
+          [Math.round(c.x), Math.round(c.y), 0.9],
+          [Math.round(b[0]), Math.round(b[1]), 0.45],
+        ];
+      }
       mark2(c.x, c.y);
       // 用脊本身的颜色（比邻域暗），不用笔上平均色——平均色会把脊洗淡
       const color = rgbHex(data[c.i], data[c.i + 1], data[c.i + 2]);
@@ -2151,7 +2179,7 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
         color,
         size,
         opacity: 0.75,
-        points: toCanvas(traced.points, rect),
+        points: toCanvas(pts, rect),
       });
       ops2.push({
         kind: "stroke",
@@ -2159,7 +2187,7 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
         size,
         opacity: 0.75,
         taper: true,
-        points: traced.points.map((p) => [p[0], p[1], p[2]]),
+        points: pts.map((p) => [p[0], p[1], p[2]]),
       });
     }
     if (strokes2.length) {
