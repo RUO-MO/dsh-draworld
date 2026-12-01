@@ -1396,7 +1396,42 @@ function closedDraftStage(cut, subject, rect, guidePaths) {
     if (pts.length < 2) continue;
     guides.push({ color: "#8c8994", size: Number((Math.min(w, h) / 240).toFixed(1)), opacity: 0.13, points: pts });
   }
+  // 重心/主轴 gesture：一条穿过主体的长线，定动态和重心
+  let gsx = 0, gsy = 0, gxx = 0, gyy = 0, gxy = 0, gn = 0;
+  let gx0 = w, gy0 = h, gx1 = 0, gy1 = 0;
+  for (let y = 0; y < h; y += 3) {
+    for (let x = 0; x < w; x += 3) {
+      if (!subject[y * w + x]) continue;
+      gsx += x; gsy += y; gxx += x * x; gyy += y * y; gxy += x * y; gn += 1;
+      gx0 = Math.min(gx0, x); gy0 = Math.min(gy0, y); gx1 = Math.max(gx1, x); gy1 = Math.max(gy1, y);
+    }
+  }
+  let gesture = null;
+  if (gn > 30) {
+    const cx = gsx / gn;
+    const cy = gsy / gn;
+    const ang = 0.5 * Math.atan2(2 * (gxy / gn - cx * cy), gxx / gn - cx * cx - (gyy / gn - cy * cy));
+    const dx = Math.cos(ang);
+    const dy = Math.sin(ang);
+    let t0 = Infinity, t1 = -Infinity;
+    for (const [x, y] of [[gx0, gy0], [gx1, gy0], [gx0, gy1], [gx1, gy1]]) {
+      const t = (x - cx) * dx + (y - cy) * dy;
+      t0 = Math.min(t0, t); t1 = Math.max(t1, t);
+    }
+    if (t1 - t0 > Math.min(w, h) * 0.3) {
+      const px = -dy;
+      const py = dx;
+      const midOff = (t1 - t0) * 0.035;
+      const pts = [
+        [cx + dx * t0, cy + dy * t0],
+        [cx + dx * (t0 + t1) / 2 + px * midOff, cy + dy * (t0 + t1) / 2 + py * midOff],
+        [cx + dx * t1, cy + dy * t1],
+      ].map(([x, y]) => [Math.round(rect.x + x), Math.round(rect.y + y)]);
+      gesture = { color: "#8c8994", size: Number((Math.min(w, h) / 200).toFixed(1)), opacity: 0.055, points: pts };
+    }
+  }
   const allStrokes = canvasStrokes.concat(guides);
+  if (gesture) allStrokes.push(gesture);
   return {
     stage: {
       key: "draft",
@@ -1406,7 +1441,7 @@ function closedDraftStage(cut, subject, rect, guidePaths) {
       taper: true,
       minSize: 0.3,
       strokes: allStrokes,
-      stats: { items: allStrokes.length, strokes: allStrokes.length, loops: lines.length, guides: guides.length },
+      stats: { items: allStrokes.length, strokes: allStrokes.length, loops: lines.length, guides: guides.length, gesture: gesture ? 1 : 0 },
     },
     ops: [
       ...kept.map((l) => ({
@@ -1425,6 +1460,14 @@ function closedDraftStage(cut, subject, rect, guidePaths) {
         taper: true,
         points: g.points.map((p) => [p[0] - rect.x, p[1] - rect.y]),
       })),
+      ...(gesture ? [{
+        kind: "stroke",
+        color: gesture.color,
+        size: gesture.size,
+        opacity: gesture.opacity,
+        taper: true,
+        points: gesture.points.map((p) => [p[0] - rect.x, p[1] - rect.y]),
+      }] : []),
     ],
   };
 }
