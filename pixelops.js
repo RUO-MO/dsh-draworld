@@ -1858,9 +1858,10 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
   // 四轮不只按误差，还给人类画师的语义：大关系 → 中间调 → 暗部 → 收形
   const rounds = [
     { key: "finish1", name: "成稿-大关系", gap: 15, thr: 40, cap: 240, size: 13, opacity: 0.55, tone: [0, 255] },
-    { key: "finish2", name: "成稿-中间调", gap: 9, thr: 28, cap: 420, size: 8.5, opacity: 0.58, tone: [65, 214] },
-    { key: "finish3", name: "成稿-暗部", gap: 6, thr: 20, cap: 640, size: 5.5, opacity: 0.62, tone: [0, 125] },
+    { key: "finish2", name: "成稿-中间调", gap: 9, thr: 28, cap: 420, size: 8.5, opacity: 0.58, tone: [55, 215] },
+    { key: "finish3", name: "成稿-暗部", gap: 6, thr: 20, cap: 640, size: 5.5, opacity: 0.62, tone: [0, 140] },
     { key: "finish4", name: "成稿-收形", gap: 4, thr: 14, cap: 860, size: 3.5, opacity: 0.66, tone: [0, 255] },
+    { key: "finish5", name: "成稿-高光", gap: 3, thr: 16, cap: 320, size: 2.4, opacity: 0.6, tone: [185, 255] },
   ];
   const budget = Math.max(600, Math.min(40000, Number(opts.maxStrokes) || 4000));
   let surf = baseSurf;
@@ -1894,10 +1895,12 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
         const e = errOf(xi, yi);
         if (e < round.thr) continue;
         const L = rgbLum(data[yi * w + xi], data[yi * w + xi + 1], data[yi * w + xi + 2]);
-        // 语义是偏好不是硬门槛：中间调/暗部优先，但不放弃范围外的高误差点
-        const prefer = round.key === "finish2" || round.key === "finish3";
+        // 语义是偏好不是硬门槛：中间调/暗部/高光优先，但不放弃范围外的高误差点
+        const prefer = round.key === "finish2" || round.key === "finish3" || round.key === "finish5";
         const inTone = L >= round.tone[0] && L <= round.tone[1];
-        const score = prefer ? e * (inTone ? 1.25 : 0.72) : e;
+        const toneBoost = round.key === "finish5" ? 1.3 : 1.25;
+        const toneFall = round.key === "finish5" ? 0.45 : 0.72;
+        const score = prefer ? e * (inTone ? toneBoost : toneFall) : e;
         cands.push({ x: xi, y: yi, e, score });
       }
     }
