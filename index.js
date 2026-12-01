@@ -155,6 +155,20 @@ function normalizeGroups(raw) {
     seen.add(id);
     list.splice(at + 1, 0, { ...def, id });
   }
+  // 骨架组顺序必须跟着 GROUP_ORDER 走：它同时是面板顺序和渲染 z 序。
+  // 老文档里五组的顺序是旧的（lineart 排在 color 前面），只补不排的话
+  // 升级后组序还是错的，线稿会继续被色稿盖住。
+  const skeletonRank = new Map(GROUP_ORDER.map((k, i) => [k, i]));
+  const isSkeleton = (g) => skeletonRank.has(g.kind);
+  const skeletons = list.filter(isSkeleton).sort((a, b) => skeletonRank.get(a.kind) - skeletonRank.get(b.kind));
+  // 自定义组保持相对位置：把骨架组按新顺序依次写回它们原来占的槽位
+  let si = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    if (isSkeleton(list[i])) {
+      list[i] = skeletons[si];
+      si += 1;
+    }
+  }
   return list;
 }
 
