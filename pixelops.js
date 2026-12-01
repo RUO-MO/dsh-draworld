@@ -1511,6 +1511,95 @@ function mergeLineSegments(segments, partLabels, partKeys, w) {
   return result.map(({ len, ...rest }) => rest);
 }
 
+/** 扫描线填充局部 mask（比逐像素 pointInPolygon 快一个量级）。 */
+function rasterRingLocal(ring, bw, bh, x0, y0, out, value) {
+  const n = ring.length;
+  for (let y = 0; y < bh; y += 1) {
+    const yc = y0 + y + 0.5;
+    const xs = [];
+    for (let i = 0; i < n; i += 1) {
+      const a = ring[i];
+      const b = ring[(i + 1) % n];
+      if ((a[1] <= yc && b[1] > yc) || (b[1] <= yc && a[1] > yc)) {
+        xs.push(a[0] + ((yc - a[1]) * (b[0] - a[0])) / (b[1] - a[1]));
+      }
+    }
+    xs.sort((a, b) => a - b);
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const xa = Math.max(0, Math.ceil(xs[k] - x0));
+      const xb = Math.min(bw - 1, Math.floor(xs[k + 1] - x0));
+      for (let x = xa; x <= xb; x += 1) out[y * bw + x] = value;
+    }
+  }
+}
+
+/** 把一个色块按线稿切开：只保留线稿没有盖到的连通块，色稿不再跨线。 */
+function splitFillByLine(fill, lineMask, w, h, lineSum, iw) {
+  if (fill.area < w * h * 0.0025) return [fill];
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of fill.points) {
+    x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]);
+    y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]);
+  }
+  x0 = Math.max(0, Math.floor(x0) - 1);
+  y0 = Math.max(0, Math.floor(y0) - 1);
+  x1 = Math.min(w - 1, Math.ceil(x1) + 1);
+  y1 = Math.min(h - 1, Math.ceil(y1) + 1);
+  const bw = x1 - x0 + 1;
+  const bh = y1 - y0 + 1;
+  if (bw < 4 || bh < 4) return [fill];
+  const onLine = lineSum[(y1 + 1) * iw + (x1 + 1)] - lineSum[y0 * iw + (x1 + 1)] - lineSum[(y1 + 1) * iw + x0] + lineSum[y0 * iw + x0];
+  if (onLine < 1) return [fill];
+  const local = new Uint8Array(bw * bh);
+  rasterRingLocal(fill.points, bw, bh, x0, y0, local, 1);
+  for (const hole of fill.holes || []) rasterRingLocal(hole, bw, bh, x0, y0, local, 0);
+  for (let y = 0; y < bh; y += 1) {
+    for (let x = 0; x < bw; x += 1) {
+      if (local[y * bw + x] && lineMask[(y0 + y) * w + x0 + x]) local[y * bw + x] = 0;
+    }
+  }
+  const seen = new Uint8Array(bw * bh);
+  const stack = new Int32Array(bw * bh);
+  const parts = [];
+  for (let p = 0; p < bw * bh; p += 1) {
+    if (!local[p] || seen[p]) continue;
+    let top = 1;
+    stack[0] = p;
+    seen[p] = 1;
+    const pixels = [p];
+    while (top > 0) {
+      top -= 1;
+      const q = stack[top];
+      const x = q % bw;
+      const y = (q - x) / bw;
+      const nb = [x > 0 ? q - 1 : -1, x < bw - 1 ? q + 1 : -1, y > 0 ? q - bw : -1, y < bh - 1 ? q + bw : -1];
+      for (const nq of nb) {
+        if (nq < 0 || seen[nq] || !local[nq]) continue;
+        seen[nq] = 1;
+        stack[top] = nq;
+        top += 1;
+        pixels.push(nq);
+      }
+    }
+    if (pixels.length >= 12) parts.push(pixels);
+  }
+  if (parts.length <= 1 || parts.length > 60) return [fill];
+  const out = [];
+  for (const pixels of parts) {
+    const comp = new Uint8Array(bw * bh);
+    for (const q of pixels) comp[q] = 1;
+    for (const f of maskToFills(comp, bw, bh, fill.color, 8, 0.9)) {
+      out.push({
+        color: fill.color,
+        points: f.points.map((p) => [Math.round(p[0] + x0), Math.round(p[1] + y0)]),
+        holes: [],
+        area: f.area,
+      });
+    }
+  }
+  return out.length ? out : [fill];
+}
+
 /** ② 线稿：Sobel 强边 → 抽中心线。它划定边界，后面的色块和补笔都不许越线。 */
 function closedLineStage(cut, subject, rect, partLabels, partKeys) {
   const { w, h, data } = cut;
@@ -1908,7 +1997,27 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
     processLog.push(line.stage.name);
   }
 
+  // 从已勾的线稿生成 barrier：色稿只在线的缝里铺，不跨线
+  const lineSurf = renderOps(w, h, line.ops);
+  const lineMask = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p += 1) if (lineSurf.data[p * 4 + 3] > 16) lineMask[p] = 1;
+  const lineDil = new Uint8Array(w * h);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const p = y * w + x;
+      if (lineMask[p] || (x > 0 && lineMask[p - 1]) || (x < w - 1 && lineMask[p + 1]) || (y > 0 && lineMask[p - w]) || (y < h - 1 && lineMask[p + w])) lineDil[p] = 1;
+    }
+  }
+  const lineIW = w + 1;
+  const lineSum = new Float64Array(lineIW * (h + 1));
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const k = (y + 1) * lineIW + (x + 1);
+      lineSum[k] = lineSum[k - 1] + lineSum[k - lineIW] - lineSum[k - lineIW - 1] + (lineDil[y * w + x] ? 1 : 0);
+    }
+  }
   const used = new Set();
+  let lineClippedFills = 0;
   const pushFlat = (key, name, fills) => {
     if (!fills || !fills.length) return;
     stages.push({
@@ -1957,7 +2066,12 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
   const partZ = { hair: 0, top: 1, bottom: 2, prop: 3, hand: 4, face: 5 };
   for (const [key, name] of [...CLOSED_PARTS].sort((a, b) => (partZ[a[0]] ?? 9) - (partZ[b[0]] ?? 9))) {
     const part = partByKey.get(key);
-    if (part) pushFlat(key, name, part.fills.filter(keepFill));
+    if (part) {
+      const prepared = part.fills.filter(keepFill);
+      const clipped = prepared.flatMap((f) => splitFillByLine(f, lineDil, w, h, lineSum, lineIW));
+      lineClippedFills += Math.max(0, clipped.length - prepared.length);
+      pushFlat(key, name, clipped);
+    }
   }
   // 部件拆分必然覆盖全部色块；只有拆分为空（极端情况）才整块兜底，避免重复铺
   if (!used.size) pushFlat("rest", "色稿-其余", (quant && quant.fills) || []);
@@ -2008,6 +2122,7 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
       subjectCells: coverage.subjectCells,
       coveredCells: coverage.coveredCells,
       baseCoveragePct: quant && quant.stats ? quant.stats.coveragePct : null,
+      lineClippedFills,
       strokeTotal,
       meanErr: Number(refine.meanErr.toFixed(2)),
       rounds: refine.stages.map((s) => ({ name: s.name, strokes: s.strokes.length, before: s.stats.meanErrBefore, after: s.stats.meanErrAfter })),

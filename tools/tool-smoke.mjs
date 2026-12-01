@@ -87,6 +87,7 @@ if (closedMode) {
   const fni = proc.findIndex((n) => String(n).startsWith('成稿-'));
   if (!(pi > 0 && pi < fi && fi < fni)) throw new Error(`人类流程顺序不对：${proc.join(' → ')}`);
   console.log('流程:', proc.join(' → '));
+  if (!(copied.paintStats.lineClippedFills > 0)) throw new Error('色稿没有按线稿切');
   if (!copied.paintLayers.some((l) => l.kind === 'fill')) throw new Error('闭环缺色稿色块');
   if (!(copied.metrics.meanColorDiff !== undefined)) throw new Error('闭环缺色差指标');
   console.log('闭环阶段顺序:', seq.join(' → '));
