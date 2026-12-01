@@ -1439,6 +1439,9 @@ function mergeLineSegments(segments, partLabels, partKeys, w) {
     return key === undefined || key < 0 ? "" : partKeys[key] || "";
   };
   const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  // 相邻部件允许跨接（发梢搭脸、飘带压肩），但端点/方向要求更严
+  const ADJ = new Set(["face|hair", "hair|face", "hair|top", "top|hair", "face|hand", "hand|face", "hand|top", "top|hand", "prop|top", "top|prop", "prop|bottom", "bottom|prop", "hair|prop", "prop|hair"]);
+  const adjacent = (a, b) => Boolean(a && b && ADJ.has(`${a}|${b}`));
   const chains = [];
   for (const item of items) {
     if (item.used) continue;
@@ -1463,14 +1466,15 @@ function mergeLineSegments(segments, partLabels, partKeys, w) {
           const de = dist(tip, other.pts[other.pts.length - 1]);
           const reversed = de < ds;
           const gap = Math.min(ds, de);
-          if (gap > 26) continue;
+          const opart = partOf(reversed ? other.pts[other.pts.length - 1] : other.pts[0]);
+          const samePart = !chain.part || !opart || chain.part === opart;
+          if (gap > (samePart ? 26 : 22)) continue;
           const op = reversed ? other.pts[other.pts.length - 1] : other.pts[0];
           const ang = Math.atan2(op[1] - tip[1], op[0] - tip[0]);
           let diff = Math.abs(ang - dir);
           if (diff > Math.PI) diff = 2 * Math.PI - diff;
-          if (diff > 0.85) continue;
-          const opart = partOf(op);
-          if (chain.part && opart && chain.part !== opart) continue;
+          if (diff > (samePart ? 0.85 : 0.55)) continue;
+          if (chain.part && opart && chain.part !== opart && !adjacent(chain.part, opart)) continue;
           const score = gap + diff * 8;
           if (score < bestScore) { bestScore = score; best = { other, reversed }; }
         }
