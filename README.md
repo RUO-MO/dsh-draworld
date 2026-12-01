@@ -43,7 +43,11 @@ https://github.com/RUO-MO/dsh-draworld
 1. 下载 [最新 Release](https://github.com/RUO-MO/dsh-draworld/releases) 的 zip 解压，或 `git clone https://github.com/RUO-MO/dsh-draworld.git`。
 2. 插件管理里添加这个目录。
 
-装完都要**停用再启用**（宿主代码生效）；只改界面代码时 `Ctrl+R` 刷新页面即可。
+装完都要**重启 DSH**（宿主代码生效）。只改界面代码时 `Ctrl+R` 刷新页面即可。
+
+> **注意**：在插件管理里「停用再启用」**不会**让宿主代码生效——Node 的 ESM 模块是缓存的，
+> 进程不重启就还是旧代码。判断方法：`<数据目录>/endpoint.json` 里有 `pid`，看那个进程的启动时间，
+> 早于你更新文件的时间就是在跑旧代码。
 想确认装的是新版本：打开画界后访问 `http://127.0.0.1:<DSH端口>/canvas-api/diagnostics`，`api=3`、`scope.mode=session`；
 不确定端口就打开画界右列的「版本」卡，或直接读 `<数据目录>/endpoint.json`（里面有 `origin`/`port`/`pid`/`version`）。
 
