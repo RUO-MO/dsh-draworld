@@ -136,6 +136,17 @@ const fixed = await definition.execute({ action: 'fix' });
 console.log('fix:', fixed.ok, (fixed.error || '').slice(0, 40));
 if (fixed.ok) throw new Error('fix 不该在 paint 画布上描线');
 
+// maxStrokes 必须真的是参数：0.1.71 及以前闭环里五轮上限硬编码合计 2480，
+// 预算恒大于它，maxStrokes=4000 和 12000 出图逐字节相同（工具却回显「已加到 12000」）。
+// 这条断言就是防它再悄悄失效。
+const smallBudget = await definition.execute({ action: 'copy', style: 'paint', maxStrokes: 4000 });
+const bigBudget = await definition.execute({ action: 'copy', style: 'paint', maxStrokes: 16000 });
+const countOf = (r) => (r.paintStats && r.paintStats.strokeTotal) || 0;
+console.log('maxStrokes 生效: 4000 →', countOf(smallBudget), '笔; 16000 →', countOf(bigBudget), '笔');
+if (!(countOf(bigBudget) > countOf(smallBudget) * 1.5)) {
+  throw new Error(`maxStrokes 没生效：4000 出 ${countOf(smallBudget)} 笔，16000 出 ${countOf(bigBudget)} 笔`);
+}
+
 // 只跑两步：五步开关生效
 const partial = await definition.execute({ action: 'copy', style: 'paint', paintStages: 'base,accent', maxStrokes: 1000 });
 assertLossless(partial, 'partial');

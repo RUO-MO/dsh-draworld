@@ -1907,7 +1907,7 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
   if (opts.refine === false || opts.closedRounds === 0) return { stages: [], surf: baseSurf, meanErr: 0 };
   const { w, h, data } = cut;
   // 四轮不只按误差，还给人类画师的语义：大关系 → 中间调 → 暗部 → 收形
-  const rounds = [
+  const baseRounds = [
     { key: "finish1", name: "成稿-大关系", gap: 15, thr: 40, cap: 240, size: 13, opacity: 0.55, tone: [0, 255] },
     { key: "finish2", name: "成稿-中间调", gap: 9, thr: 28, cap: 420, size: 8.5, opacity: 0.58, tone: [55, 215] },
     { key: "finish3", name: "成稿-暗部", gap: 6, thr: 20, cap: 640, size: 5.5, opacity: 0.62, tone: [0, 140] },
@@ -1915,6 +1915,18 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
     { key: "finish5", name: "成稿-高光", gap: 3, thr: 16, cap: 320, size: 2.4, opacity: 0.6, tone: [185, 255], blend: "normal" },
   ];
   const budget = Math.max(600, Math.min(40000, Number(opts.maxStrokes) || 4000));
+  // maxStrokes 要真的是参数：以前五轮上限硬编码合计 2480，预算恒大于它，
+  // 所以 maxStrokes=4000 和 12000 出图逐字节相同（工具却回显「已加到 12000」）。
+  // 这里按预算给每轮上限和取样间距同时缩放：预算 <= 4000 时 scale=1，
+  // 行为与旧版完全一致（不为了「参数更严」反而降质）；给得更多才把笔拆得更细、
+  // 取样更密，笔数才真的会涨。
+  const budgetScale = Math.max(1, budget / 4000);
+  const rounds = baseRounds.map((r) => ({
+    ...r,
+    cap: Math.max(24, Math.round(r.cap * budgetScale)),
+    gap: Math.max(2, Math.round(r.gap / Math.sqrt(budgetScale))),
+    size: Math.max(1.2, r.size / Math.sqrt(Math.sqrt(budgetScale))),
+  }));
   let surf = baseSurf;
   const stages = [];
   const errOf = (x, y) => {
@@ -1959,9 +1971,31 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
     const chosen = [];
     const strokes = [];
     const ops = [];
+    // 间距去重原来是 chosen.some(...) 的 O(n²)：笔数一多（预算放大后几千笔）就卡成几十秒。
+    // 换成格子哈希，判定等价，复杂度降到 O(1) 摊还。
+    const minDist = round.gap * 1.6;
+    const cellOf = Math.max(4, minDist);
+    const grid = new Map();
+    const tooClose = (x, y) => {
+      const gx = Math.floor(x / cellOf);
+      const gy = Math.floor(y / cellOf);
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const arr = grid.get((gy + dy) * 100003 + (gx + dx));
+          if (!arr) continue;
+          for (const q of arr) if (Math.hypot(q[0] - x, q[1] - y) < minDist) return true;
+        }
+      }
+      return false;
+    };
+    const mark = (x, y) => {
+      const key = Math.floor(y / cellOf) * 100003 + Math.floor(x / cellOf);
+      const arr = grid.get(key);
+      if (arr) arr.push([x, y]); else grid.set(key, [[x, y]]);
+    };
     for (const c of cands) {
       if (strokes.length >= cap) break;
-      if (chosen.some((q) => Math.hypot(q.x - c.x, q.y - c.y) < round.gap * 1.6)) continue;
+      if (tooClose(c.x, c.y)) continue;
       const traced = traceFlowStroke(cut, field, bgMask, c.x, c.y, {
         stepLen: Math.max(2, round.size * 0.32),
         maxLen: Math.min(w, h) * 0.09,
@@ -1970,6 +2004,7 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
       });
       if (!traced) continue;
       chosen.push(c);
+      mark(c.x, c.y);
       const color = rgbHex(traced.avg[0], traced.avg[1], traced.avg[2]);
       strokes.push({
         color,

@@ -4037,9 +4037,12 @@ export function apply(ctx, config = {}) {
               // 用户已经给 8000 了还在劝 8000，纯属噪音。
               const suggestStrokes = Math.min(20000, Math.max(Math.round(baseStrokes * 1.8), 6000));
               const suggestStep = Math.max(4, Math.round(baseStep) - 2);
-              // 闭环四阶段不看 maxStrokes，覆盖靠色块密度 + 补笔轮次，别给错旋钮
+              // 闭环四阶段：覆盖率主要由色块密度决定，但成稿补笔的预算也真的跟 maxStrokes 走了
+              // （0.1.72 之前 maxStrokes 在闭环里完全失效，这里说「不看 maxStrokes」是错的）
               if (metrics && metrics.mode === "closed-loop") {
-                nextSteps.push(`整幅覆盖 ${fullPct}%：闭环模式下覆盖率由色块密度决定，可试 paintBlocks=320、paintBaseMinArea=600 让色稿更细，成稿补笔会自动跟着收`);
+                nextSteps.push(baseStrokes < 12000
+                  ? `整幅覆盖 ${fullPct}%：先试 maxStrokes=${Math.max(12000, Math.round(baseStrokes * 2))}（让成稿补笔更密），再调 paintBlocks=320、paintBaseMinArea=600 让色稿分得更碎`
+                  : `整幅覆盖 ${fullPct}%：本轮 maxStrokes=${baseStrokes} 已较密；再往上主要靠色块密度，试 paintBlocks=320、paintBaseMinArea=600`);
               } else {
                 nextSteps.push(style === "paint"
                   ? `整幅覆盖 ${fullPct}%：本轮 maxStrokes=${baseStrokes}、paintStep=${baseStep}；再密一档可试 maxStrokes=${suggestStrokes}、paintStep=${suggestStep}`
