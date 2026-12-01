@@ -794,8 +794,23 @@ function splitFillParts(fills, cut) {
     const faceShare = maskShare(faceMask, samples);
     const handShare = maskShare(handMask, samples);
     const inHead = head && cx >= head.x0 && cx <= head.x1 && cy >= head.y0 && cy <= head.y1;
+    // 五官（眼线/眉/鼻影/唇线）是「头部里的暗色块」，原来一律被下面的 hair 规则吃掉：
+    // 判据只有 `inHead && lum < 100`，眼睛眉毛唇线全满足，于是脸区几乎没有暗色部件，
+    // 后面所有「按部件分配预算」（结构暗脊的保底名额、色稿分块）都落不到皮肤上。
+    // 实测脸框里 82 笔暗脊只有 7 笔落在皮肤上，就是这条规则的锅。
+    // 修法：暗色块只要「贴着皮肤」（离最近的皮肤连通域很近）就算脸，不看面积份额
+    // ——五官本身很小，maskShare 永远凑不到 0.5。
+    let nearSkin = false;
+    if (inHead && lum < 100) {
+      const reach = Math.max(10, Math.round(Math.min(w, h) * 0.022));
+      for (let y2 = Math.max(0, Math.round(cy) - reach); y2 <= Math.min(h - 1, Math.round(cy) + reach) && !nearSkin; y2 += 2) {
+        for (let x2 = Math.max(0, Math.round(cx) - reach); x2 <= Math.min(w - 1, Math.round(cx) + reach); x2 += 2) {
+          if (faceMask[y2 * w + x2]) { nearSkin = true; break; }
+        }
+      }
+    }
     let key;
-    if (faceShare >= 0.5) key = "face";
+    if (faceShare >= 0.5 || nearSkin) key = "face";
     else if (handShare >= 0.5) key = "hand";
     else if ((inHead && lum < 100) || (lum < 70 && y < 0.36)) key = "hair";
     else if (y > 0.62) key = "bottom";
