@@ -1340,8 +1340,13 @@ function closedSubjectMask(cut, bgMask) {
 }
 
 /** ① 草稿：主体剪影降采样取轮廓。只负责位置和比例，不负责像。 */
-function closedDraftStage(cut, subject, rect) {
+function closedDraftStage(cut, subject, rect, guidePaths) {
   const { w, h } = cut;
+  let jseed = 20261201;
+  const rndJitter = () => {
+    jseed = (jseed * 1103515245 + 12345) % 2147483648;
+    return jseed / 2147483648;
+  };
   const ds = Math.max(6, Math.round(Math.min(w, h) / 180));
   const sw = Math.ceil(w / ds);
   const sh = Math.ceil(h / ds);
@@ -1370,24 +1375,49 @@ function closedDraftStage(cut, subject, rect) {
     opacity: 0.16,
     points: l.pts.map((p) => [Math.round(rect.x + p[0]), Math.round(rect.y + p[1])]),
   }));
+  // 人类草稿不是只有外轮廓：从色阶边界抽一批长线做构图/结构辅助线，低透明度铅笔
+  const guides = [];
+  for (const path of guidePaths || []) {
+    if (guides.length >= 28) break;
+    let len = 0;
+    for (let i = 1; i < path.length; i += 1) len += Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]);
+    if (len < Math.min(w, h) * 0.055) continue;
+    const stride = Math.max(1, Math.floor(path.length / 6));
+    const pts = path.filter((_, i) => i % stride === 0 || i === path.length - 1)
+      .map((p) => [Math.round(rect.x + p[0] + (rndJitter() - 0.5) * 4), Math.round(rect.y + p[1] + (rndJitter() - 0.5) * 4)]);
+    if (pts.length < 2) continue;
+    guides.push({ color: "#8c8994", size: Number((Math.min(w, h) / 240).toFixed(1)), opacity: 0.13, points: pts });
+  }
+  const allStrokes = canvasStrokes.concat(guides);
   return {
     stage: {
       key: "draft",
       name: "草稿",
       kind: "brush",
       brush: "pencil",
-      taper: false,
-      strokes: canvasStrokes,
-      stats: { items: canvasStrokes.length, strokes: canvasStrokes.length, loops: lines.length },
+      taper: true,
+      minSize: 0.3,
+      strokes: allStrokes,
+      stats: { items: allStrokes.length, strokes: allStrokes.length, loops: lines.length, guides: guides.length },
     },
-    ops: kept.map((l) => ({
-      kind: "stroke",
-      color: "#8c8994",
-      size: Number((Math.min(w, h) / 150).toFixed(1)),
-      opacity: 0.16,
-      taper: false,
-      points: l.pts,
-    })),
+    ops: [
+      ...kept.map((l) => ({
+        kind: "stroke",
+        color: "#8c8994",
+        size: Number((Math.min(w, h) / 150).toFixed(1)),
+        opacity: 0.16,
+        taper: true,
+        points: l.pts,
+      })),
+      ...guides.map((g) => ({
+        kind: "stroke",
+        color: g.color,
+        size: g.size,
+        opacity: g.opacity,
+        taper: true,
+        points: g.points.map((p) => [p[0] - rect.x, p[1] - rect.y]),
+      })),
+    ],
   };
 }
 
@@ -1843,22 +1873,22 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
   const allOps = [];
   const processLog = [];
 
-  // ① 草稿
-  const draft = closedDraftStage(cut, subject, rect);
-  if (draft.stage.strokes.length) {
-    stages.push(draft.stage);
-    allOps.push(...draft.ops);
-    processLog.push(draft.stage.name);
-  }
-
-  // ② 色稿：只铺固有色，故意画平，明暗留给成稿
-  //    容差直接决定「装饰纹样会不会被抹成方块」，默认比旧管线细一档
+  // 先做色阶分析（不是可见阶段），供草稿辅助线和线稿部件标签使用
   const quant = paintBaseFromBitmap(cut, rect, {
     ...opts,
     bgMask,
     wantEdge: true,
     baseTolerance: opts.baseTolerance === undefined ? 0.95 : opts.baseTolerance,
   });
+
+  // ① 草稿
+  const draft = closedDraftStage(cut, subject, rect, quant && quant.paths);
+  if (draft.stage.strokes.length) {
+    stages.push(draft.stage);
+    allOps.push(...draft.ops);
+    processLog.push(draft.stage.name);
+  }
+
   // ② 线稿：人类流程里先勾线，再铺色；线稿最终仍在最上层
   const line = closedLineStage(cut, subject, rect, quant && quant.partLabels, quant && quant.partKeys);
   if (line.stage.strokes.length) {

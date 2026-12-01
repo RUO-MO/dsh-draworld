@@ -78,6 +78,8 @@ if (closedMode) {
   if (at('线稿') < 0 || at('成稿-收形') < 0) throw new Error('闭环缺线稿/成稿阶段');
   if (!(at('草稿') < at('成稿-收形') && at('成稿-收形') < at('线稿'))) throw new Error(`闭环顺序不对：${seq.join(' → ')}`);
   if (at('线稿') !== seq.length - 1) throw new Error('线稿必须在最上层');
+  const draftLayer = copied.paintLayers.find((l) => l.name === '草稿');
+  if (!draftLayer || draftLayer.items < 10) throw new Error(`草稿太简：${draftLayer && draftLayer.items}`);
   const proc = copied.paintStats && copied.paintStats.process;
   if (!proc || proc[0] !== '草稿') throw new Error('缺人类流程日志');
   const pi = proc.indexOf('线稿');
