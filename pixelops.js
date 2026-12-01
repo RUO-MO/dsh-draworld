@@ -1162,7 +1162,16 @@ function paintBaseFromBitmap(cut, rect, opts) {
   // 0.403→0.484、细节量 0.533→0.607、脸区 0.367→0.407，笔数几乎不变
   // （7500→7483），代价约 +0.7s。小图（<0.5MP）用 w*h/40000 免得碎成点。
   const minArea = Math.max(8, Math.round(Number(opts.baseMinArea) || Math.min(24, (w * h) / 40000)));
-  const inset = Math.max(0, opts.inset === undefined ? 1.2 : (Number(opts.inset) || 0));
+  // 色块多边形内缩量：原来是 1.2px（「给下面的线稿让出 1px 缝」）。
+  // 但量过误差分布：主体内部平均误差 39.7，边缘带（2px 内有白底）高达 184.5，
+  // **4.65 倍**——SSIM 的损失几乎全在边缘那一圈。内缩 1.2px 正是那圈漏白的来源。
+  // 扫过 0 / 0.4 / 0.8 / 1.2：
+  //   1.2（旧默认）SSIM .496 边缘召回 .492 脸 .376 手 .562
+  //   0.8          .503        .500       .382     .577
+  //   0.4          .509        .505       .390     .582   ← 最优
+  //   0            .500        .490       .386     .572   （完全不缩反而回退：接缝没给线稿留位）
+  // 第二张图同样全面上升（SSIM .647→.662、边缘召回 .619→.625、脸 .604→.624）。
+  const inset = Math.max(0, opts.inset === undefined ? 0.4 : (Number(opts.inset) || 0));
   const bg = opts.bgMask || whiteBackgroundMask(cut);
   const res = posterizeFills(cut.data, w, h, {
     colors: colorCount,
