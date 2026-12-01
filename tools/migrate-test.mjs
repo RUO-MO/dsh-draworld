@@ -45,9 +45,11 @@ console.log('order:', names.join(' → '));
 console.log('roles:', roles.join(' → '));
 console.log('blends:', blends.join(' → '));
 console.log('groups:', docResult.groups.length, 'version:', docResult.version);
-if (names.join(',') !== ['收边', '铺底', '塑形', '过渡', '点睛'].join(',')) throw new Error(`迁移后顺序不对：${names}`);
-if (roles.join(',') !== ['line', 'base', 'shadow1', 'shadow2', 'highlight'].join(',')) throw new Error(`role 映射不对：${roles}`);
-if (blends.join(',') !== ['multiply', 'normal', 'multiply', 'multiply', 'screen'].join(',')) throw new Error(`默认混合模式不对：${blends}`);
+// 组顺序 = 绘制顺序，0.1.77 起把「线稿」放在最后（最上层），
+// 否则分组之后线稿组会跑到色稿下面被整片盖掉。
+if (names.join(',') !== ['铺底', '塑形', '过渡', '点睛', '收边'].join(',')) throw new Error(`迁移后顺序不对：${names}`);
+if (roles.join(',') !== ['base', 'shadow1', 'shadow2', 'highlight', 'line'].join(',')) throw new Error(`role 映射不对：${roles}`);
+if (blends.join(',') !== ['normal', 'multiply', 'multiply', 'screen', 'multiply'].join(',')) throw new Error(`默认混合模式不对：${blends}`);
 if (docResult.groups.length !== 5) throw new Error('没有建 5 个默认组');
 if (docResult.version !== 3) throw new Error('version 不是 3');
 // 按层分文件：主 doc.json 不扛笔迹，layers/*.json 每层一份

@@ -57,7 +57,11 @@ const DEFAULT_DOC = {
 };
 
 // ---- 图层栈（v3）：组 → role → 层；顺序常量是渲染与插入位置的唯一依据 ----
-const GROUP_ORDER = ["ref", "sketch", "lineart", "color", "final"];
+// 组顺序 = 绘制顺序（底 → 顶）。
+// 线稿组必须排在色稿组**之后**：0.1.76 之前所有层都塞在 g_color 里靠追加顺序让线稿最后画，
+// 一旦按语义分组，线稿组会跑到色稿下面被色块整片盖掉（实测边缘召回 0.491→0.438）。
+// 线稿用 multiply，压在最上面正好保留结构，也不遮色稿。
+const GROUP_ORDER = ["ref", "sketch", "color", "final", "lineart"];
 const ROLE_ORDER = {
   sketch: ["sketch", "perspective"],
   lineart: ["line", "lineColor", "occlusion"],
@@ -177,6 +181,36 @@ const PAINT_STAGE_ROLE = {
   base: "base", block: "shadow1", block1: "shadow1", block2: "shadow1", block3: "shadow1", blend: "shadow2", edge: "line", accent: "highlight",
   sketch: "sketch", lineColor: "lineColor", occlusion: "occlusion", lightblock: "lightblock",
   texture: "texture", iridescent: "iridescent", atmosphere: "atmosphere", grade: "grade",
+  // 闭环管线（paintClosedLoop）的 stage key 不在上面这张表里，原来全都落到默认值 "base"，
+  // 于是 15 个层全被塞进「色稿」组，成稿/线稿/草图组永远是空的（面板上就是这么显示的）。
+  // 这里按它们的语义补上，角色决定的不只是分组，还有 z 高度和默认混合模式。
+  draft: "sketch",            // 草稿 → 草图组
+  line: "line",               // 线稿 → 线稿组
+  // 闭环的成稿/结构暗脊用 g_final / g_lineart 组，role 必须属于对应组，
+  // 否则 insertOrdered 里 roleIndex 查不到会返回 -1、组内顺序乱掉（实测 SSIM 0.497→0.462）。
+  // 这几个 role 的默认 blend 不是 normal，所以下面统一用 stage.blend 覆盖回 normal，
+  // 保证「只改分组、不改渲染」。
+  ridge: "occlusion",         // 结构暗脊 → 线稿组
+  finish1: "texture",         // 成稿-大关系
+  finish2: "texture",         // 成稿-中间调
+  finish3: "texture",         // 成稿-暗部
+  finish4: "texture",         // 成稿-收形
+  finish5: "highlight",       // 成稿-高光
+};
+// 光靠 role 推不出组：ROLE_GROUP 把 shadow1/shadow2/lightblock 都算「色稿」，
+// 于是「成稿-中间调/暗部/大关系」会留在色稿组里，面板上看着就是「没有按这个分组」。
+// 闭环这几个阶段本来就属于成稿，这里显式指定组，不再靠 role 猜。
+const PAINT_STAGE_GROUP = {
+  ridge: "g_lineart",
+  finish1: "g_final", finish2: "g_final", finish3: "g_final",
+  finish4: "g_final", finish5: "g_final",
+};
+// 闭环这几个阶段一律 normal 混合：它们的 role 只是为了落对组，
+// 不能顺带把 blend 也改掉（否则渲染结果变了，指标会掉）。
+const PAINT_STAGE_BLEND = {
+  ridge: "normal",
+  finish1: "normal", finish2: "normal", finish3: "normal",
+  finish4: "normal", finish5: "normal",
 };
 const PAINT_STAGE_NAME = {
   base: "固有色平铺", block: "一级暗部", block1: "一级暗部-浅", block2: "一级暗部-中", block3: "一级暗部-深", blend: "二级暗部", edge: "精线稿", accent: "高光",
@@ -4149,6 +4183,8 @@ export function apply(ctx, config = {}) {
             const hasLine = Array.isArray(job.paintStages) && job.paintStages.some((s) => s.key === "edge");
             const pickStageLayer = (stage, nameOverride) => {
               const role = PAINT_STAGE_ROLE[stage.key] || "base";
+              const wantGroup = PAINT_STAGE_GROUP[stage.key];
+              const wantBlend = PAINT_STAGE_BLEND[stage.key] || stage.blend || blendOfRole(role);
               const want = nameOverride || PAINT_STAGE_NAME[stage.key] || stage.name || "图层";
               const legacy = [stage.name, "铺底", "塑形", "过渡", "收边", "点睛"].filter(Boolean);
               if (stage.key === "block1") legacy.push("一级暗部");
@@ -4159,10 +4195,14 @@ export function apply(ctx, config = {}) {
                   docs.clear(found.id);
                 }
                 // 草稿/线色这类层可能是锁的，重跑前临时解锁
-                docs.updateLayer(found.id, { role, name: want, blend: stage.blend || blendOfRole(role), locked: false, clipTo: stage.clipTo || null, opacity: stage.opacity === undefined ? 1 : stage.opacity, lockAlpha: false, approx: stage.approx === true });
+                docs.updateLayer(found.id, { role, name: want, blend: wantBlend, locked: false, clipTo: stage.clipTo || null, opacity: stage.opacity === undefined ? 1 : stage.opacity, lockAlpha: false, approx: stage.approx === true });
+                // 老文档里这几个层可能落在色稿组，顺手挪回成稿组
+                if (wantGroup && found.groupId !== wantGroup) {
+                  try { docs.moveLayerToGroup(found.id, wantGroup); } catch { /* 组不存在就留在原地 */ }
+                }
                 return found;
               }
-              return docs.addLayer(want, { role, blend: stage.blend || blendOfRole(role), clipTo: stage.clipTo || null, opacity: stage.opacity, approx: stage.approx === true });
+              return docs.addLayer(want, { role, groupId: wantGroup, blend: wantBlend, clipTo: stage.clipTo || null, opacity: stage.opacity, approx: stage.approx === true });
             };
             // 13 步管线：role 决定 z 高度与 blend
             if (isPaint && Array.isArray(job.paintStages)) {
