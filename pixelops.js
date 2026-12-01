@@ -751,6 +751,13 @@ function splitFillParts(fills, cut) {
   const { w, h } = cut;
   const { faceMask, handMask, face, hands } = skinComponents(cut);
   const total = w * h;
+  // 头部区域：脸 bbox 左右扩 25%、下扩 18%，限制“头发”不要把肩部深色衣料算进去
+  const head = face ? {
+    x0: face.bbox.x0 - w * 0.25,
+    x1: face.bbox.x1 + w * 0.25,
+    y0: Math.max(0, face.bbox.y0 - h * 0.25),
+    y1: face.bbox.y1 + h * 0.05,
+  } : null;
   const parts = { face: [], hair: [], top: [], bottom: [], hand: [], prop: [] };
   const maskShare = (mask, pts) => {
     if (!mask) return 0;
@@ -786,10 +793,11 @@ function splitFillParts(fills, cut) {
     ].filter((p) => pointInPolygon(p[0], p[1], fill.points));
     const faceShare = maskShare(faceMask, samples);
     const handShare = maskShare(handMask, samples);
+    const inHead = head && cx >= head.x0 && cx <= head.x1 && cy >= head.y0 && cy <= head.y1;
     let key;
-    if (faceShare >= 0.4) key = "face";
-    else if (handShare >= 0.4) key = "hand";
-    else if (lum < 82 && y < 0.42) key = "hair";
+    if (faceShare >= 0.5) key = "face";
+    else if (handShare >= 0.5) key = "hand";
+    else if ((inHead && lum < 100) || (lum < 70 && y < 0.36)) key = "hair";
     else if (y > 0.62) key = "bottom";
     else if (x < 0.08 || x > 0.92 || (fill.area < total * 0.002 && y < 0.3)) key = "prop";
     else key = "top";
@@ -1861,7 +1869,7 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
     { key: "finish2", name: "成稿-中间调", gap: 9, thr: 28, cap: 420, size: 8.5, opacity: 0.58, tone: [55, 215] },
     { key: "finish3", name: "成稿-暗部", gap: 6, thr: 20, cap: 640, size: 5.5, opacity: 0.62, tone: [0, 140] },
     { key: "finish4", name: "成稿-收形", gap: 4, thr: 14, cap: 860, size: 3.5, opacity: 0.66, tone: [0, 255] },
-    { key: "finish5", name: "成稿-高光", gap: 3, thr: 16, cap: 320, size: 2.4, opacity: 0.6, tone: [185, 255] },
+    { key: "finish5", name: "成稿-高光", gap: 3, thr: 16, cap: 320, size: 2.4, opacity: 0.6, tone: [185, 255], blend: "normal" },
   ];
   const budget = Math.max(600, Math.min(40000, Number(opts.maxStrokes) || 4000));
   let surf = baseSurf;
@@ -1943,6 +1951,7 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
       name: round.name,
       kind: "brush",
       brush: "hard",
+      blend: round.blend || "normal",
       taper: true,
       minSize: 0.3,
       strokes,
