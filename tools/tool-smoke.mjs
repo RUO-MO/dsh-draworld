@@ -68,7 +68,7 @@ console.log('metrics:', JSON.stringify({ coveragePct: copied.metrics && copied.m
 if (!copied.ok) throw new Error(copied.error);
 assertLossless(copied, 'copy');
 if (copied.computedBy !== 'host') throw new Error('computedBy 不是 host');
-// 闭环四阶段：草稿 → 色稿-*（按部件拆）→ 线稿 → 成稿-*（多轮补笔）
+// 闭环四阶段：草稿 → 色稿-*（按部件拆）→ 成稿-*（多轮补笔）→ 线稿（最后落，防止被宽笔盖掉）
 const closedMode = copied.paintStats && copied.paintStats.mode === 'closed-loop';
 if (closedMode) {
   if (!copied.paintLayers || copied.paintLayers.length < 7) throw new Error(`闭环层数不够：${copied.paintLayers && copied.paintLayers.length}`);
@@ -76,7 +76,8 @@ if (closedMode) {
   const at = (n) => seq.findIndex((x) => x === n);
   if (at('草稿') !== 0) throw new Error('闭环第一层必须是草稿');
   if (at('线稿') < 0 || at('成稿-收形') < 0) throw new Error('闭环缺线稿/成稿阶段');
-  if (!(at('草稿') < at('线稿') && at('线稿') < at('成稿-收形'))) throw new Error(`闭环顺序不对：${seq.join(' → ')}`);
+  if (!(at('草稿') < at('成稿-收形') && at('成稿-收形') < at('线稿'))) throw new Error(`闭环顺序不对：${seq.join(' → ')}`);
+  if (at('线稿') !== seq.length - 1) throw new Error('线稿必须在最上层');
   if (!copied.paintLayers.some((l) => l.kind === 'fill')) throw new Error('闭环缺色稿色块');
   if (!(copied.metrics.meanColorDiff !== undefined)) throw new Error('闭环缺色差指标');
   console.log('闭环阶段顺序:', seq.join(' → '));
@@ -89,7 +90,11 @@ if (closedMode) {
     if (!copied.paintLayers.some((l) => l.name === name)) throw new Error(`缺 06 部件：${name}`);
   }
 }
-if (copied.metrics.meanColorDiff > 34) throw new Error(`06 色差没降下来：${copied.metrics.meanColorDiff}`);
+const lineLayer = (copied.paintLayers || []).find((l) => l.name === '线稿');
+if (!lineLayer || lineLayer.items < 400) throw new Error(`线稿结构线不够：${lineLayer && lineLayer.items}`);
+if (copied.paintLayers[copied.paintLayers.length - 1].name !== '线稿') throw new Error('线稿层不在最上面，会被成稿宽笔盖掉');
+if (copied.metrics.meanColorDiff > 34) throw new Error(`色差没降下来：${copied.metrics.meanColorDiff}`);
+console.log('line:', lineLayer.items, 'strokes (top layer)');
 
 // 把工具产出的真实文档用宿主 rasterDoc 渲一张，检查 v3 层缓冲合成效果
 const { rasterDoc, encodePng } = await import('../pixels.js');

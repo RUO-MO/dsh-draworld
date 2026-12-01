@@ -1394,8 +1394,10 @@ function closedLineStage(cut, subject, rect) {
   const lum = new Float32Array(w * h);
   for (let p = 0, i = 0; p < w * h; p += 1, i += 4) lum[p] = rgbLum(data[i], data[i + 1], data[i + 2]);
   const mag = new Float32Array(w * h);
-  const hist = new Uint32Array(96);
+  const score = new Float32Array(w * h);
+  const thrMap = new Float32Array(w * h);
   let total = 0;
+  for (let p = 0; p < w * h; p += 1) if (subject[p]) total += 1;
   for (let y = 1; y < h - 1; y += 1) {
     const row = y * w;
     for (let x = 1; x < w - 1; x += 1) {
@@ -1403,22 +1405,101 @@ function closedLineStage(cut, subject, rect) {
       if (!subject[p]) continue;
       const gx = (lum[p - w + 1] + 2 * lum[p + 1] + lum[p + w + 1]) - (lum[p - w - 1] + 2 * lum[p - 1] + lum[p + w - 1]);
       const gy = (lum[p + w - 1] + 2 * lum[p + w] + lum[p + w + 1]) - (lum[p - w - 1] + 2 * lum[p - w] + lum[p - w + 1]);
-      const m = Math.sqrt(gx * gx + gy * gy);
-      mag[p] = m;
-      hist[Math.min(95, (m / 8) | 0)] += 1;
-      total += 1;
+      mag[p] = Math.sqrt(gx * gx + gy * gy);
     }
   }
-  let acc = 0;
-  let cutIdx = 95;
-  for (let i = 95; i >= 0; i -= 1) {
-    acc += hist[i];
-    if (acc >= total * 0.07) { cutIdx = i; break; }
+  // 局部对比自适应：窗口内梯度均值/标准差 + 暗部增益，替代全图 top 7%
+  const radius = Math.max(8, Math.round(Math.min(w, h) / 45));
+  const iw = w + 1;
+  const cntI = new Float64Array(iw * (h + 1));
+  const lumI = new Float64Array(iw * (h + 1));
+  const magI = new Float64Array(iw * (h + 1));
+  const mag2I = new Float64Array(iw * (h + 1));
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const p = y * w + x;
+      const k = (y + 1) * iw + (x + 1);
+      const on = subject[p] ? 1 : 0;
+      const m = mag[p];
+      cntI[k] = cntI[k - 1] + cntI[k - iw] - cntI[k - iw - 1] + on;
+      lumI[k] = lumI[k - 1] + lumI[k - iw] - lumI[k - iw - 1] + (on ? lum[p] : 0);
+      magI[k] = magI[k - 1] + magI[k - iw] - magI[k - iw - 1] + (on ? m : 0);
+      mag2I[k] = mag2I[k - 1] + mag2I[k - iw] - mag2I[k - iw - 1] + (on ? m * m : 0);
+    }
   }
-  const thr = Math.max(18, cutIdx * 8);
+  const boxSum = (I, x0, y0, x1, y1) => I[(y1 + 1) * iw + (x1 + 1)] - I[y0 * iw + (x1 + 1)] - I[(y1 + 1) * iw + x0] + I[y0 * iw + x0];
+  const hist = new Uint32Array(128);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const p = y * w + x;
+      if (!subject[p]) continue;
+      const x0 = Math.max(0, x - radius);
+      const y0 = Math.max(0, y - radius);
+      const x1 = Math.min(w - 1, x + radius);
+      const y1 = Math.min(h - 1, y + radius);
+      const n = Math.max(1, boxSum(cntI, x0, y0, x1, y1));
+      const meanMag = boxSum(magI, x0, y0, x1, y1) / n;
+      const meanMag2 = boxSum(mag2I, x0, y0, x1, y1) / n;
+      const stdMag = Math.sqrt(Math.max(0, meanMag2 - meanMag * meanMag));
+      const meanLum = boxSum(lumI, x0, y0, x1, y1) / n;
+      // 暗部增益：深色密集处梯度绝对值小，但相对对比更重要
+      const boost = 0.55 + 0.9 * (1 - Math.min(255, Math.max(0, meanLum)) / 255);
+      // 结构线通常是「比周围暗的脊」：梯度 + 局部暗差，深色衣褶/发丝才不会被吞
+      const dark = Math.max(0, meanLum - lum[p]);
+      const s = mag[p] * boost + dark * 0.45;
+      score[p] = s;
+      thrMap[p] = Math.max(5, (meanMag + 0.35 * stdMag) * boost);
+      hist[Math.min(127, s / 4 | 0)] += 1;
+    }
+  }
+  // 双阈值滞后：强种子 + 弱连通，把断开的衣褶/发丝接成连续线
+  const queue = new Int32Array(w * h);
+  let qh = 0;
+  let qt = 0;
+  for (let p = 0; p < w * h; p += 1) {
+    if (subject[p] && score[p] >= thrMap[p] * 1.55) {
+      queue[qt++] = p;
+    }
+  }
+  const onMask = new Uint8Array(w * h);
+  while (qh < qt) {
+    const p = queue[qh++];
+    if (onMask[p]) continue;
+    onMask[p] = 1;
+    const x = p % w;
+    const y = (p - x) / w;
+    for (let dy = -1; dy <= 1; dy += 1) {
+      for (let dx = -1; dx <= 1; dx += 1) {
+        if (!dx && !dy) continue;
+        const nx = x + dx;
+        const ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        const nq = ny * w + nx;
+        if (onMask[nq] || !subject[nq]) continue;
+        if (score[nq] >= thrMap[nq] * 0.72) queue[qt++] = nq;
+      }
+    }
+  }
+  // 只做上限保护：滞后选出的点超过 15% 时再按全局分数收一次
+  let onCount = 0;
+  let adaptive = 0;
+  for (let p = 0; p < w * h; p += 1) {
+    if (!onMask[p]) continue;
+    onCount += 1;
+    adaptive += thrMap[p];
+  }
+  let capThr = 0;
+  if (total > 0 && onCount > total * 0.15) {
+    let acc = 0;
+    for (let i = 127; i >= 0; i -= 1) {
+      acc += hist[i];
+      if (acc >= total * 0.15) { capThr = i * 4; break; }
+    }
+  }
+  const thr = onCount > 0 ? adaptive / onCount : 8;
   const ink = new Uint8ClampedArray(w * h * 4);
   for (let p = 0; p < w * h; p += 1) {
-    const on = subject[p] && mag[p] >= thr;
+    const on = onMask[p] && score[p] >= capThr;
     const i = p * 4;
     ink[i] = on ? 0 : 255;
     ink[i + 1] = on ? 0 : 255;
@@ -1426,9 +1507,10 @@ function closedLineStage(cut, subject, rect) {
     ink[i + 3] = 255;
   }
   const traced = traceInk(ink, w, h, {
+    mode: "center",
     threshold: 0.5,
-    minLength: Math.max(10, Math.round(Math.min(w, h) * 0.011)),
-    maxLines: 700,
+    minLength: Math.max(8, Math.round(Math.min(w, h) * 0.008)),
+    maxLines: 1200,
     tolerance: 1.2,
     smooth: 2,
     fit: true,
@@ -1440,6 +1522,7 @@ function closedLineStage(cut, subject, rect) {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     let glen = 0;
     let gsum = 0;
+    let ltSum = 0;
     let weak = 0;
     for (let i = 0; i < path.length; i += 1) {
       const p = path[i];
@@ -1450,16 +1533,21 @@ function closedLineStage(cut, subject, rect) {
       if (i) glen += Math.hypot(p[0] - path[i - 1][0], p[1] - path[i - 1][1]);
       const px = Math.max(0, Math.min(w - 1, Math.round(p[0])));
       const py = Math.max(0, Math.min(h - 1, Math.round(p[1])));
-      const m2 = mag[py * w + px];
-      gsum += m2;
-      if (m2 < thr) weak += 1;
+      const q = py * w + px;
+      const s2 = score[q];
+      const lt = thrMap[q];
+      gsum += s2;
+      ltSum += lt;
+      if (s2 < lt * 0.72) weak += 1;
     }
     const diag = Math.hypot(x1 - x0, y1 - y0);
     if (diag > Math.min(w, h) * 0.42) continue;
     if (path.length < 8 && glen > Math.max(w, h) * 0.12) continue;
-    if (gsum / path.length < thr * 1.25) continue;
-    // 一条线只要有三成以上落在平滑渐变区，就是「把断边连起来」的伪线，直接丢
-    if (weak / path.length > 0.38) continue;
+    if (gsum / path.length < (ltSum / path.length) * 0.9) continue;
+    // 一条线只要有两成以上落在平滑渐变区，就是「把断边连起来」的伪线，直接丢
+    if (weak / path.length > 0.26) continue;
+    // 长线必须几乎全程有局部对比，跨过空背景的直线不要
+    if (glen > Math.min(w, h) * 0.16 && weak / path.length > 0.1) continue;
     let bestL = 999;
     let best = null;
     for (const p of path) {
@@ -1471,7 +1559,7 @@ function closedLineStage(cut, subject, rect) {
     }
     if (!best) continue;
     inner.push({
-      color: rgbHex(best[0] * 0.86, best[1] * 0.86, best[2] * 0.86),
+      color: rgbHex(best[0] * 0.62, best[1] * 0.62, best[2] * 0.62),
       size: 2,
       opacity: 0.9,
       points: path.map((p) => [Math.round(p[0]), Math.round(p[1])]),
@@ -1485,7 +1573,7 @@ function closedLineStage(cut, subject, rect) {
       brush: "liner",
       taper: false,
       strokes: inner.map((s) => ({ ...s, points: s.points.map((p) => [p[0] + rect.x, p[1] + rect.y]) })),
-      stats: { items: inner.length, strokes: inner.length, threshold: Math.round(thr) },
+      stats: { items: inner.length, strokes: inner.length, threshold: Math.round(thr), adaptive: true, localWindow: radius, inkPct: total ? Math.round((onCount / total) * 1000) / 10 : 0 },
     },
     ops: inner.map((s) => ({ kind: "stroke", ...s, taper: false })),
   };
@@ -1714,6 +1802,12 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
     : closedRefineStages(cut, subject, bgMask, field, rect, rnd, allOps, baseSurf, { ...opts, maxStrokes });
   stages.push(...refine.stages);
 
+  // 线稿最后落：成稿补笔是宽笔，会把线盖掉；把线层提到最上面才保得住结构
+  const lineIdx = stages.indexOf(line.stage);
+  if (lineIdx >= 0) {
+    stages.splice(lineIdx, 1);
+    stages.push(line.stage);
+  }
   const total = stages.reduce((n, s) => n + (s.kind === "fill" ? s.fills.length : (s.strokes ? s.strokes.length : 0)), 0);
   const strokeTotal = stages.reduce((n, s) => n + (s.strokes ? s.strokes.length : 0), 0);
   const coverage = estimateCoverage(cut, stages);
