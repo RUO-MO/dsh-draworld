@@ -41,6 +41,7 @@ const copied = await definition.execute({
   paintStep: Number(flags.step) || 10,
   paintColors: Number(flags.colors) || 12,
   paintBlocks: Number(flags.blocks) || 220,
+  paintBaseMinArea: flags.minarea === undefined ? undefined : Number(flags.minarea),
   maxStrokes: Number(flags.strokes) || 4000,
   autoCheck: false,
 });

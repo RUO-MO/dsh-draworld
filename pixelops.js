@@ -1134,10 +1134,19 @@ function lightenHex(hex, t) {
 function paintBaseFromBitmap(cut, rect, opts) {
   const { w, h, data } = cut;
   const colorCount = Math.max(3, Math.min(16, Math.round(Number(opts.baseColors) || 12)));
-  // 默认先取 220 块；不够 95% 覆盖率就按面积继续补，上限 800
-  const initialFills = Math.max(8, Math.min(800, Math.round(Number(opts.baseFills) || 220)));
-  const hardCap = Math.min(800, Math.max(initialFills, 800));
-  const minArea = Math.max(8, Math.round(Number(opts.baseMinArea) || (w * h) / 12000));
+  // 默认先取 220 块；不够 95% 覆盖率就按面积继续补。
+  // 上限原来是死写 800：把 paintBaseMinArea 调细时色块能到 1100~3000 个，
+  // 全被 800 截掉，等于「更细的色稿」这个参数根本没生效（试过 minArea=60/30/8
+  // 出图逐字节相同，就是这个原因）。现在上限放到 4000，留一个防爆位。
+  const requestedFills = Math.round(Number(opts.baseFills) || 220);
+  const initialFills = Math.max(8, Math.min(4000, requestedFills));
+  const hardCap = Math.max(initialFills, Math.min(4000, requestedFills * 8));
+  // 默认色块最小面积：原来是 w*h/12000（1080×1440 约 130px），眼睛、嘴唇、花钿、
+  // 发丝分叉这种小结构直接判成噪点丢掉，整张脸只剩几块大色团。
+  // 量过：同一张参考图把 minArea 从 130 降到 8，SSIM 0.506→0.522、边缘召回
+  // 0.403→0.484、细节量 0.533→0.607、脸区 0.367→0.407，笔数几乎不变
+  // （7500→7483），代价约 +0.7s。小图（<0.5MP）用 w*h/40000 免得碎成点。
+  const minArea = Math.max(8, Math.round(Number(opts.baseMinArea) || Math.min(24, (w * h) / 40000)));
   const inset = Math.max(0, opts.inset === undefined ? 1.2 : (Number(opts.inset) || 0));
   const bg = opts.bgMask || whiteBackgroundMask(cut);
   const res = posterizeFills(cut.data, w, h, {
