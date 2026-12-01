@@ -78,6 +78,13 @@ if (closedMode) {
   if (at('线稿') < 0 || at('成稿-收形') < 0) throw new Error('闭环缺线稿/成稿阶段');
   if (!(at('草稿') < at('成稿-收形') && at('成稿-收形') < at('线稿'))) throw new Error(`闭环顺序不对：${seq.join(' → ')}`);
   if (at('线稿') !== seq.length - 1) throw new Error('线稿必须在最上层');
+  const proc = copied.paintStats && copied.paintStats.process;
+  if (!proc || proc[0] !== '草稿') throw new Error('缺人类流程日志');
+  const pi = proc.indexOf('线稿');
+  const fi = proc.findIndex((n) => String(n).startsWith('色稿-'));
+  const fni = proc.findIndex((n) => String(n).startsWith('成稿-'));
+  if (!(pi > 0 && pi < fi && fi < fni)) throw new Error(`人类流程顺序不对：${proc.join(' → ')}`);
+  console.log('流程:', proc.join(' → '));
   if (!copied.paintLayers.some((l) => l.kind === 'fill')) throw new Error('闭环缺色稿色块');
   if (!(copied.metrics.meanColorDiff !== undefined)) throw new Error('闭环缺色差指标');
   console.log('闭环阶段顺序:', seq.join(' → '));

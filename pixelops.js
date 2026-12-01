@@ -1841,12 +1841,14 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
   const subject = closedSubjectMask(cut, bgMask);
   const stages = [];
   const allOps = [];
+  const processLog = [];
 
   // ① 草稿
   const draft = closedDraftStage(cut, subject, rect);
   if (draft.stage.strokes.length) {
     stages.push(draft.stage);
     allOps.push(...draft.ops);
+    processLog.push(draft.stage.name);
   }
 
   // ② 色稿：只铺固有色，故意画平，明暗留给成稿
@@ -1857,6 +1859,14 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
     wantEdge: true,
     baseTolerance: opts.baseTolerance === undefined ? 0.95 : opts.baseTolerance,
   });
+  // ② 线稿：人类流程里先勾线，再铺色；线稿最终仍在最上层
+  const line = closedLineStage(cut, subject, rect, quant && quant.partLabels, quant && quant.partKeys);
+  if (line.stage.strokes.length) {
+    stages.push(line.stage);
+    allOps.push(...line.ops);
+    processLog.push(line.stage.name);
+  }
+
   const used = new Set();
   const pushFlat = (key, name, fills) => {
     if (!fills || !fills.length) return;
@@ -1870,6 +1880,7 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
       parts: [],
       stats: { items: fills.length, fills: fills.length },
     });
+    processLog.push(name);
     for (const f of fills) {
       used.add(f);
       allOps.push({ kind: "fill", color: f.color, points: f.points, holes: f.holes || [], alpha: 1 });
@@ -1927,19 +1938,13 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
     }
   }
 
-  // ③ 线稿：描在色稿之上
-  const line = closedLineStage(cut, subject, rect, quant && quant.partLabels, quant && quant.partKeys);
-  if (line.stage.strokes.length) {
-    stages.push(line.stage);
-    allOps.push(...line.ops);
-  }
-
   // ④ 成稿：从「已经画出来的画面」出发做差
   const baseSurf = renderOps(w, h, allOps);
   const refine = process.env.DSH_NO_REFINE === "1"
     ? { stages: [], surf: baseSurf, meanErr: 0 }
     : closedRefineStages(cut, subject, bgMask, field, rect, rnd, allOps, baseSurf, { ...opts, maxStrokes });
   stages.push(...refine.stages);
+  for (const s of refine.stages) processLog.push(s.name);
 
   // 线稿最后落：成稿补笔是宽笔，会把线盖掉；把线层提到最上面才保得住结构
   const lineIdx = stages.indexOf(line.stage);
@@ -1955,6 +1960,7 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
     total,
     stats: {
       mode: "closed-loop",
+      process: processLog,
       step,
       maxStrokes,
       coveragePct: coverage.coveragePct,

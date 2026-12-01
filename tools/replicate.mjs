@@ -117,6 +117,7 @@ const lines = [
   `判型     ${res.style}${res.styleSource === 'detected' ? '（自动）' : '（指定）'}  ·  色数 ${res.detect.colorCount}  白底 ${(res.detect.whiteFrac * 100).toFixed(0)}%  墨 ${(res.detect.inkFrac * 100).toFixed(0)}%  边缘 ${(res.detect.edgeDensity * 100).toFixed(0)}%`,
   `画布     ${res.canvas.width}×${res.canvas.height}`,
   `图层     ${res.layers.length} 个 · ${res.strokes} 笔`,
+  ...(res.process ? [`过程     ${res.process.join(" → ")}`] : []),
   `覆盖率   ${m.coveragePct === undefined ? '—' : `${m.coveragePct}%`}${res.inkCoveragePct === undefined || res.inkCoveragePct === null ? '' : `（相对墨迹 ${res.inkCoveragePct}%）`}${m.extraPct === undefined ? '' : `  多画 ${m.extraPct}%`}${m.meanColorDiff === undefined ? '' : `  色差 ${m.meanColorDiff}`}${m.meanDeltaE === undefined ? '' : `（ΔE≈${m.meanDeltaE}）`}`,
 ];
 if (process.env.DSH_DEBUG_METRICS === '1') lines.push(`metrics   ${Object.keys(m).join(',')}`);

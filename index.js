@@ -4076,6 +4076,7 @@ export function apply(ctx, config = {}) {
               strokes: docs.summary().strokes,
               metrics,
               inkCoveragePct,
+              process: (copied.paintStats && copied.paintStats.process) || null,
               convergence: target > 0
                 ? {
                   target: Math.round(wantFullPct) / 100,
