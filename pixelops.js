@@ -1534,7 +1534,7 @@ function rasterRingLocal(ring, bw, bh, x0, y0, out, value) {
 }
 
 /** 把一个色块按线稿切开：只保留线稿没有盖到的连通块，色稿不再跨线。 */
-function splitFillByLine(fill, lineMask, w, h, lineSum, iw) {
+function splitFillByLine(fill, lineMask, w, h, lineSum, iw, data) {
   if (fill.area < w * h * 0.0025) return [fill];
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const p of fill.points) {
@@ -1587,10 +1587,20 @@ function splitFillByLine(fill, lineMask, w, h, lineSum, iw) {
   const out = [];
   for (const pixels of parts) {
     const comp = new Uint8Array(bw * bh);
-    for (const q of pixels) comp[q] = 1;
-    for (const f of maskToFills(comp, bw, bh, fill.color, 8, 0.9)) {
+    let sr = 0, sg = 0, sb = 0, sn = 0;
+    for (const q of pixels) {
+      comp[q] = 1;
+      const px = x0 + (q % bw);
+      const py = y0 + Math.floor(q / bw);
+      const i = (py * w + px) * 4;
+      if (data[i + 3] < 16) continue;
+      sr += data[i]; sg += data[i + 1]; sb += data[i + 2]; sn += 1;
+    }
+    // 每个线稿单元按参考图局部平均取色；太小的单元沿用原色块，避免噪点
+    const color = sn >= 24 ? rgbHex(sr / sn, sg / sn, sb / sn) : fill.color;
+    for (const f of maskToFills(comp, bw, bh, color, 8, 0.9)) {
       out.push({
-        color: fill.color,
+        color,
         points: f.points.map((p) => [Math.round(p[0] + x0), Math.round(p[1] + y0)]),
         holes: [],
         area: f.area,
@@ -1958,7 +1968,7 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
  * 闭环版复刻主函数。返回结构和旧版一致，宿主不用改。
  */
 function paintClosedLoop(cut, rect, palette, opts = {}) {
-  const { w, h } = cut;
+  const { w, h, data } = cut;
   const step = Math.max(5, Math.min(40, Math.round(Number(opts.step) || 10)));
   const maxStrokes = Math.max(200, Math.min(40000, Number(opts.maxStrokes) || 4000));
   let seed = 20261201;
@@ -2068,7 +2078,7 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
     const part = partByKey.get(key);
     if (part) {
       const prepared = part.fills.filter(keepFill);
-      const clipped = prepared.flatMap((f) => splitFillByLine(f, lineDil, w, h, lineSum, lineIW));
+      const clipped = prepared.flatMap((f) => splitFillByLine(f, lineDil, w, h, lineSum, lineIW, data));
       lineClippedFills += Math.max(0, clipped.length - prepared.length);
       pushFlat(key, name, clipped);
     }
