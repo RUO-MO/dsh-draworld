@@ -1942,12 +1942,13 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
     const i = (y * w + x) * 4;
     return Math.abs(surf.data[i] - data[i]) + Math.abs(surf.data[i + 1] - data[i + 1]) + Math.abs(surf.data[i + 2] - data[i + 2]);
   };
-  const meanErr = () => {
+  const meanErr = (on) => {
+    const src = on || surf;
     let sum = 0;
     let n = 0;
     for (let p = 0, i = 0; p < w * h; p += 1, i += 4) {
       if (!subject[p]) continue;
-      sum += Math.abs(surf.data[i] - data[i]) + Math.abs(surf.data[i + 1] - data[i + 1]) + Math.abs(surf.data[i + 2] - data[i + 2]);
+      sum += Math.abs(src.data[i] - data[i]) + Math.abs(src.data[i + 1] - data[i + 1]) + Math.abs(src.data[i + 2] - data[i + 2]);
       n += 1;
     }
     return n ? sum / n : 0;
@@ -2059,6 +2060,124 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
       break;
     }
     prevErr = err;
+  }
+  // ⑤ 结构暗脊：前五轮是「按误差降序取点 + 顺方向场长笔 + 取笔上平均色」，
+  // 本质上是在铺平均色，天生会把眼睛轮廓、唇线、鼻影这类「细而比周围暗的脊」
+  // 抹平——这就是脸区打分一直上不去的原因。
+  // 用一个 oracle 实验量过：只把参考图脸区 5408 个真实暗脊像素贴到成品上，
+  // 脸区 SSIM 就从 0.366 跳到 0.498（整体 0.486→0.493）。说明缺的不是颜色、
+  // 是这些暗脊本身。所以再加一轮专门画它们：取局部暗脊点，用细笔、按脊色落笔。
+  if (budget - used > 200) {
+    const dark = [];
+    const dr = 4;
+    for (let y = dr; y < h - dr; y += 2) {
+      for (let x = dr; x < w - dr; x += 2) {
+        const p = y * w + x;
+        if (!subject[p] || bgMask[p]) continue;
+        const i = p * 4;
+        const L = rgbLum(data[i], data[i + 1], data[i + 2]);
+        if (L > 205) continue;
+        let sum = 0;
+        let cnt = 0;
+        for (let dy = -dr; dy <= dr; dy += 2) {
+          for (let dx = -dr; dx <= dr; dx += 2) {
+            const q = (y + dy) * w + (x + dx);
+            sum += rgbLum(data[q * 4], data[q * 4 + 1], data[q * 4 + 2]);
+            cnt += 1;
+          }
+        }
+        const drop = sum / cnt - L;
+        // 暗脊：明显比 4px 邻域暗，且自身已经偏暗（排除白底边缘）
+        if (drop < 20) continue;
+        // 试过按 drop / 局部亮度 的「相对对比」排序，想把皮肤上的浅脊提到头发前面，
+        // 结果 SSIM 0.489→0.488、脸 0.365→0.362，更差，所以仍用绝对 drop。
+        dark.push({ x, y, drop, i });
+      }
+    }
+    dark.sort((a, b) => b.drop - a.drop);
+    const capDark = Math.max(60, Math.min(2200, Math.round(budget - used)));
+    const picked = [];
+    const grid2 = new Map();
+    const cell2 = 5;
+    const near = (x, y) => {
+      const gx = Math.floor(x / cell2);
+      const gy = Math.floor(y / cell2);
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const arr = grid2.get((gy + dy) * 100003 + (gx + dx));
+          if (arr && arr.some((q) => Math.hypot(q[0] - x, q[1] - y) < 5)) return true;
+        }
+      }
+      return false;
+    };
+    const mark2 = (x, y) => {
+      const key = Math.floor(y / cell2) * 100003 + Math.floor(x / cell2);
+      const arr = grid2.get(key);
+      if (arr) arr.push([x, y]); else grid2.set(key, [[x, y]]);
+    };
+    const strokes2 = [];
+    const ops2 = [];
+    for (const c of dark) {
+      if (strokes2.length >= capDark) break;
+      if (near(c.x, c.y)) continue;
+      // 沿方向场追一小段，让暗脊连成线而不是一个个点
+      const traced = traceFlowStroke(cut, field, bgMask, c.x, c.y, {
+        stepLen: 1.6,
+        maxLen: Math.min(w, h) * 0.035,
+        minLen: 3,
+        tol: 22,
+      });
+      if (!traced) continue;
+      mark2(c.x, c.y);
+      // 用脊本身的颜色（比邻域暗），不用笔上平均色——平均色会把脊洗淡
+      const color = rgbHex(data[c.i], data[c.i + 1], data[c.i + 2]);
+      const size = 1.5;
+      strokes2.push({
+        color,
+        size,
+        opacity: 0.75,
+        points: toCanvas(traced.points, rect),
+      });
+      ops2.push({
+        kind: "stroke",
+        color,
+        size,
+        opacity: 0.75,
+        taper: true,
+        points: traced.points.map((p) => [p[0], p[1], p[2]]),
+      });
+    }
+    if (strokes2.length) {
+      const beforeErr = prevErr;
+      // 先画到副本上再决定收不收：直接画进 surf 的话，回退时得整幅重建
+      const trial = makeSurface(w, h);
+      trial.data.set(surf.data);
+      const trialSurf = renderOps(w, h, ops2, trial);
+      const afterErr = meanErr(trialSurf);
+      // 只在这一轮真的不亏时才收（结构层可能让误差指标略升，但观感更好，
+      // 所以这里放宽到 1.02，只挡住明显变差的）
+      if (afterErr < beforeErr * 1.02) {
+        surf = trialSurf;
+        stages.push({
+          key: "ridge",
+          name: "成稿-结构暗脊",
+          kind: "brush",
+          brush: "liner",
+          blend: "normal",
+          taper: true,
+          minSize: 0.4,
+          strokes: strokes2,
+          stats: {
+            items: strokes2.length,
+            strokes: strokes2.length,
+            meanErrBefore: Number(beforeErr.toFixed(2)),
+            meanErrAfter: Number(afterErr.toFixed(2)),
+          },
+        });
+        used += strokes2.length;
+        prevErr = afterErr;
+      }
+    }
   }
   return { stages, surf, meanErr: prevErr };
 }
