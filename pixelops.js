@@ -1391,6 +1391,92 @@ function closedDraftStage(cut, subject, rect) {
   };
 }
 
+/**
+ * 把骨架断线接成「一笔」：同部件、端点接近、方向接近的线段合并，
+ * 再按弧长给压感（起收细、中间粗），更接近画师连续勾线。
+ */
+function mergeLineSegments(segments, partLabels, partKeys, w) {
+  const items = segments.map((s, i) => ({ ...s, id: i, used: false, pts: s.points.map((p) => [p[0], p[1]]) }));
+  const angleAt = (pts, end) => {
+    const a = end ? pts[pts.length - 2] : pts[1];
+    const b = end ? pts[pts.length - 1] : pts[0];
+    return Math.atan2(b[1] - a[1], b[0] - a[0]);
+  };
+  const partOf = (p) => {
+    if (!partLabels || !partKeys) return "";
+    const x = Math.max(0, Math.min(w - 1, Math.round(p[0])));
+    const key = partLabels[Math.round(p[1]) * w + x];
+    return key === undefined || key < 0 ? "" : partKeys[key] || "";
+  };
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const chains = [];
+  for (const item of items) {
+    if (item.used) continue;
+    item.used = true;
+    const chain = { pts: [...item.pts], color: item.color, size: item.size, part: partOf(item.pts[Math.floor(item.pts.length / 2)]) };
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const end of [true, false]) {
+        if (!end) {
+          // 反向后再从另一端接，等于向起笔方向延伸
+          chain.pts.reverse();
+        }
+        const tip = chain.pts[chain.pts.length - 1];
+        const base = chain.pts[Math.max(0, chain.pts.length - 2)];
+        const dir = Math.atan2(tip[1] - base[1], tip[0] - base[0]);
+        let best = null;
+        let bestScore = Infinity;
+        for (const other of items) {
+          if (other.used) continue;
+          const ds = dist(tip, other.pts[0]);
+          const de = dist(tip, other.pts[other.pts.length - 1]);
+          const reversed = de < ds;
+          const gap = Math.min(ds, de);
+          if (gap > 26) continue;
+          const op = reversed ? other.pts[other.pts.length - 1] : other.pts[0];
+          const ang = Math.atan2(op[1] - tip[1], op[0] - tip[0]);
+          let diff = Math.abs(ang - dir);
+          if (diff > Math.PI) diff = 2 * Math.PI - diff;
+          if (diff > 0.85) continue;
+          const opart = partOf(op);
+          if (chain.part && opart && chain.part !== opart) continue;
+          const score = gap + diff * 8;
+          if (score < bestScore) { bestScore = score; best = { other, reversed }; }
+        }
+        if (best) {
+          const pts = best.reversed ? [...best.other.pts].reverse() : best.other.pts;
+          // 去掉重叠端点，避免笔迹回勾
+          if (dist(chain.pts[chain.pts.length - 1], pts[0]) < 1) pts.shift();
+          chain.pts.push(...pts);
+          best.other.used = true;
+          if (!chain.part) chain.part = partOf(pts[Math.floor(pts.length / 2)]);
+          grew = true;
+          break;
+        }
+        if (!end) chain.pts.reverse();
+      }
+    }
+    if (chain.pts.length >= 6) chains.push(chain);
+  }
+  const result = chains.map((chain) => {
+    const n = chain.pts.length;
+    let len = 0;
+    for (let i = 1; i < n; i += 1) len += Math.hypot(chain.pts[i][0] - chain.pts[i - 1][0], chain.pts[i][1] - chain.pts[i - 1][1]);
+    const pts = chain.pts.map((p, i) => {
+      const t = n <= 2 ? 0.5 : i / (n - 1);
+      const pressure = Number((0.32 + 0.58 * Math.sin(Math.PI * t)).toFixed(2));
+      return [Math.round(p[0]), Math.round(p[1]), pressure];
+    });
+    // 大结构线先落、线更粗；细节短笔后压，接近画师先长线后收拾的顺序
+    const base = chain.part === "face" ? 1.5 : chain.part === "hair" ? 1.7 : 2.0;
+    const size = Number((base + Math.min(0.7, len / 520)).toFixed(2));
+    return { color: chain.color, size, opacity: 0.9, len, points: pts };
+  });
+  result.sort((a, b) => b.len - a.len);
+  return result.map(({ len, ...rest }) => rest);
+}
+
 /** ② 线稿：Sobel 强边 → 抽中心线。它划定边界，后面的色块和补笔都不许越线。 */
 function closedLineStage(cut, subject, rect, partLabels, partKeys) {
   const { w, h, data } = cut;
@@ -1616,17 +1702,19 @@ function closedLineStage(cut, subject, rect, partLabels, partKeys) {
       points: path.map((p) => [Math.round(p[0]), Math.round(p[1])]),
     });
   }
+  const merged = mergeLineSegments(inner, partLabels, partKeys, w);
   return {
     stage: {
       key: "line",
       name: "线稿",
       kind: "brush",
       brush: "liner",
-      taper: false,
-      strokes: inner.map((s) => ({ ...s, points: s.points.map((p) => [p[0] + rect.x, p[1] + rect.y]) })),
-      stats: { items: inner.length, strokes: inner.length, threshold: Math.round(thr), adaptive: true, partAware: true, parts: lineParts, localWindow: maxRadius, inkPct: total ? Math.round((onCount / total) * 1000) / 10 : 0 },
+      taper: true,
+      minSize: 0.3,
+      strokes: merged.map((s) => ({ ...s, points: s.points.map((p) => [p[0] + rect.x, p[1] + rect.y, p[2]]) })),
+      stats: { items: merged.length, strokes: merged.length, segments: inner.length, threshold: Math.round(thr), adaptive: true, partAware: true, parts: lineParts, localWindow: maxRadius, inkPct: total ? Math.round((onCount / total) * 1000) / 10 : 0 },
     },
-    ops: inner.map((s) => ({ kind: "stroke", ...s, taper: false })),
+    ops: merged.map((s) => ({ kind: "stroke", ...s, taper: true, minSize: 0.3 })),
   };
 }
 

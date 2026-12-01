@@ -91,7 +91,7 @@ if (closedMode) {
   }
 }
 const lineLayer = (copied.paintLayers || []).find((l) => l.name === '线稿');
-if (!lineLayer || lineLayer.items < 400) throw new Error(`线稿结构线不够：${lineLayer && lineLayer.items}`);
+if (!lineLayer || lineLayer.items < 300) throw new Error(`线稿结构线不够：${lineLayer && lineLayer.items}`);
 if (copied.paintLayers[copied.paintLayers.length - 1].name !== '线稿') throw new Error('线稿层不在最上面，会被成稿宽笔盖掉');
 if (copied.metrics.meanColorDiff > 34) throw new Error(`色差没降下来：${copied.metrics.meanColorDiff}`);
 console.log('line:', lineLayer.items, 'strokes (top layer)');
