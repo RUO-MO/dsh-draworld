@@ -974,7 +974,7 @@ function buildPartUnderlays(parts, cut, bg, inset = 1.2) {
     }
     out[part.key] = under;
   }
-  return out;
+  return { underlays: out, labels: label, keys: parts.map((p) => p.key) };
 }
 function shiftHueHex(hex, degrees) {
   const [r0, g0, b0] = hexToRgb(hex).map((v) => v / 255);
@@ -1191,7 +1191,8 @@ function paintBaseFromBitmap(cut, rect, opts) {
   }));
   // 06 部件级 underlay：每个部件先补满自己的区域，色差按面积再分配
   const rawParts = splitFillParts(chosen, cut);
-  const partUnderlays = buildPartUnderlays(rawParts, cut, bg, inset);
+  const partBuild = buildPartUnderlays(rawParts, cut, bg, inset);
+  const partUnderlays = partBuild.underlays;
   const parts = rawParts.map((part) => {
     const under = (partUnderlays[part.key] || []).map((f) => ({
       ...f,
@@ -1214,6 +1215,8 @@ function paintBaseFromBitmap(cut, rect, opts) {
     fills,
     outlines,
     parts,
+    partLabels: partBuild.labels,
+    partKeys: partBuild.keys,
     paths: res.paths || [],
     stats: {
       colorCount,
@@ -1389,7 +1392,7 @@ function closedDraftStage(cut, subject, rect) {
 }
 
 /** ② 线稿：Sobel 强边 → 抽中心线。它划定边界，后面的色块和补笔都不许越线。 */
-function closedLineStage(cut, subject, rect) {
+function closedLineStage(cut, subject, rect, partLabels, partKeys) {
   const { w, h, data } = cut;
   const lum = new Float32Array(w * h);
   for (let p = 0, i = 0; p < w * h; p += 1, i += 4) lum[p] = rgbLum(data[i], data[i + 1], data[i + 2]);
@@ -1408,8 +1411,23 @@ function closedLineStage(cut, subject, rect) {
       mag[p] = Math.sqrt(gx * gx + gy * gy);
     }
   }
-  // 局部对比自适应：窗口内梯度均值/标准差 + 暗部增益，替代全图 top 7%
-  const radius = Math.max(8, Math.round(Math.min(w, h) / 45));
+  // 按部件给不同窗口/阈值：脸/发用小窗更敏感，衣料用大窗压纹理噪点
+  const PART_CFG = {
+    face: { r: 8, k: 0.2, min: 3.5, dark: 0.28 },
+    hair: { r: 9, k: 0.24, min: 4, dark: 0.55 },
+    hand: { r: 9, k: 0.24, min: 4, dark: 0.35 },
+    prop: { r: 8, k: 0.26, min: 4, dark: 0.55 },
+    top: { r: 18, k: 0.42, min: 5.5, dark: 0.4 },
+    bottom: { r: 18, k: 0.42, min: 5.5, dark: 0.4 },
+  };
+  const DEF_CFG = { r: 14, k: 0.35, min: 5, dark: 0.45 };
+  const cfgAt = (p) => {
+    if (!partLabels || !partKeys) return DEF_CFG;
+    const idx = partLabels[p];
+    const key = idx >= 0 ? partKeys[idx] : null;
+    return PART_CFG[key] || DEF_CFG;
+  };
+  const maxRadius = 18;
   const iw = w + 1;
   const cntI = new Float64Array(iw * (h + 1));
   const lumI = new Float64Array(iw * (h + 1));
@@ -1433,6 +1451,8 @@ function closedLineStage(cut, subject, rect) {
     for (let x = 0; x < w; x += 1) {
       const p = y * w + x;
       if (!subject[p]) continue;
+      const cfg = cfgAt(p);
+      const radius = Math.min(maxRadius, Math.max(5, cfg.r));
       const x0 = Math.max(0, x - radius);
       const y0 = Math.max(0, y - radius);
       const x1 = Math.min(w - 1, x + radius);
@@ -1446,9 +1466,9 @@ function closedLineStage(cut, subject, rect) {
       const boost = 0.55 + 0.9 * (1 - Math.min(255, Math.max(0, meanLum)) / 255);
       // 结构线通常是「比周围暗的脊」：梯度 + 局部暗差，深色衣褶/发丝才不会被吞
       const dark = Math.max(0, meanLum - lum[p]);
-      const s = mag[p] * boost + dark * 0.45;
+      const s = mag[p] * boost + dark * cfg.dark;
       score[p] = s;
-      thrMap[p] = Math.max(5, (meanMag + 0.35 * stdMag) * boost);
+      thrMap[p] = Math.max(cfg.min, (meanMag + cfg.k * stdMag) * boost);
       hist[Math.min(127, s / 4 | 0)] += 1;
     }
   }
@@ -1516,6 +1536,7 @@ function closedLineStage(cut, subject, rect) {
     fit: true,
   });
   const inner = [];
+  const lineParts = {};
   for (const path of traced.paths || []) {
     if (path.length < 3) continue;
     // 断掉的边缘会被连线成一条横穿画面的直线，那种「点很少、跨度极大」的路径一律丢掉
@@ -1534,11 +1555,12 @@ function closedLineStage(cut, subject, rect) {
       const px = Math.max(0, Math.min(w - 1, Math.round(p[0])));
       const py = Math.max(0, Math.min(h - 1, Math.round(p[1])));
       const q = py * w + px;
-      const s2 = score[q];
-      const lt = thrMap[q];
+      const inSubject = subject[q] === 1;
+      const s2 = inSubject ? score[q] : 0;
+      const lt = inSubject ? thrMap[q] : 1;
       gsum += s2;
       ltSum += lt;
-      if (s2 < lt * 0.72) weak += 1;
+      if (!inSubject || s2 < lt * 0.72) weak += 1;
     }
     const diag = Math.hypot(x1 - x0, y1 - y0);
     if (diag > Math.min(w, h) * 0.42) continue;
@@ -1548,6 +1570,19 @@ function closedLineStage(cut, subject, rect) {
     if (weak / path.length > 0.26) continue;
     // 长线必须几乎全程有局部对比，跨过空背景的直线不要
     if (glen > Math.min(w, h) * 0.16 && weak / path.length > 0.1) continue;
+    // 再抽 16 个点验支撑：骨架把断边连起来时，中段会落在平滑区
+    let support = 0;
+    let samples = 0;
+    const sampleStep = Math.max(1, Math.floor(path.length / 16));
+    for (let i = 0; i < path.length; i += sampleStep) {
+      const p = path[i];
+      const px = Math.max(0, Math.min(w - 1, Math.round(p[0])));
+      const py = Math.max(0, Math.min(h - 1, Math.round(p[1])));
+      const q = py * w + px;
+      samples += 1;
+      if (subject[q] && score[q] >= thrMap[q] * 0.62) support += 1;
+    }
+    if (samples >= 8 && support / samples < 0.55) continue;
     let bestL = 999;
     let best = null;
     for (const p of path) {
@@ -1558,8 +1593,24 @@ function closedLineStage(cut, subject, rect) {
       if (l < bestL) { bestL = l; best = [data[i], data[i + 1], data[i + 2]]; }
     }
     if (!best) continue;
+    // 线色按局部底色自动压暗：浅色衣服上的线不再是浅灰
+    const mid = path[Math.floor(path.length / 2)];
+    const mx = Math.max(0, Math.min(w - 1, Math.round(mid[0])));
+    const my = Math.max(0, Math.min(h - 1, Math.round(mid[1])));
+    const lr = 10;
+    const lx0 = Math.max(0, mx - lr);
+    const ly0 = Math.max(0, my - lr);
+    const lx1 = Math.min(w - 1, mx + lr);
+    const ly1 = Math.min(h - 1, my + lr);
+    const ln = Math.max(1, boxSum(cntI, lx0, ly0, lx1, ly1));
+    const baseLum = boxSum(lumI, lx0, ly0, lx1, ly1) / ln;
+    const partIdx = partLabels ? partLabels[my * w + mx] : -1;
+    const partKey = partIdx >= 0 && partKeys ? partKeys[partIdx] : "";
+    const targetLum = Math.max(25, Math.min(108, baseLum * (partKey === "face" ? 0.36 : partKey === "hair" ? 0.4 : 0.44)));
+    const scale = Math.max(0.2, Math.min(1, targetLum / Math.max(10, bestL)));
+    lineParts[partKey || "unknown"] = (lineParts[partKey || "unknown"] || 0) + 1;
     inner.push({
-      color: rgbHex(best[0] * 0.62, best[1] * 0.62, best[2] * 0.62),
+      color: rgbHex(best[0] * scale, best[1] * scale, best[2] * scale),
       size: 2,
       opacity: 0.9,
       points: path.map((p) => [Math.round(p[0]), Math.round(p[1])]),
@@ -1573,7 +1624,7 @@ function closedLineStage(cut, subject, rect) {
       brush: "liner",
       taper: false,
       strokes: inner.map((s) => ({ ...s, points: s.points.map((p) => [p[0] + rect.x, p[1] + rect.y]) })),
-      stats: { items: inner.length, strokes: inner.length, threshold: Math.round(thr), adaptive: true, localWindow: radius, inkPct: total ? Math.round((onCount / total) * 1000) / 10 : 0 },
+      stats: { items: inner.length, strokes: inner.length, threshold: Math.round(thr), adaptive: true, partAware: true, parts: lineParts, localWindow: maxRadius, inkPct: total ? Math.round((onCount / total) * 1000) / 10 : 0 },
     },
     ops: inner.map((s) => ({ kind: "stroke", ...s, taper: false })),
   };
@@ -1789,7 +1840,7 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
   }
 
   // ③ 线稿：描在色稿之上
-  const line = closedLineStage(cut, subject, rect);
+  const line = closedLineStage(cut, subject, rect, quant && quant.partLabels, quant && quant.partKeys);
   if (line.stage.strokes.length) {
     stages.push(line.stage);
     allOps.push(...line.ops);
