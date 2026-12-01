@@ -1752,11 +1752,12 @@ function closedLineStage(cut, subject, rect, partLabels, partKeys) {
 function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, baseSurf, opts) {
   if (opts.refine === false || opts.closedRounds === 0) return { stages: [], surf: baseSurf, meanErr: 0 };
   const { w, h, data } = cut;
+  // 四轮不只按误差，还给人类画师的语义：大关系 → 中间调 → 暗部 → 收形
   const rounds = [
-    { key: "finish1", name: "成稿-大关系", gap: 15, thr: 40, cap: 240, size: 13, opacity: 0.55 },
-    { key: "finish2", name: "成稿-中间调", gap: 9, thr: 28, cap: 420, size: 8.5, opacity: 0.58 },
-    { key: "finish3", name: "成稿-暗部", gap: 6, thr: 20, cap: 640, size: 5.5, opacity: 0.62 },
-    { key: "finish4", name: "成稿-收形", gap: 4, thr: 14, cap: 860, size: 3.5, opacity: 0.66 },
+    { key: "finish1", name: "成稿-大关系", gap: 15, thr: 40, cap: 240, size: 13, opacity: 0.55, tone: [0, 255] },
+    { key: "finish2", name: "成稿-中间调", gap: 9, thr: 28, cap: 420, size: 8.5, opacity: 0.58, tone: [65, 214] },
+    { key: "finish3", name: "成稿-暗部", gap: 6, thr: 20, cap: 640, size: 5.5, opacity: 0.62, tone: [0, 125] },
+    { key: "finish4", name: "成稿-收形", gap: 4, thr: 14, cap: 860, size: 3.5, opacity: 0.66, tone: [0, 255] },
   ];
   const budget = Math.max(600, Math.min(40000, Number(opts.maxStrokes) || 4000));
   let surf = baseSurf;
@@ -1789,10 +1790,15 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
         if (!subject[yi * w + xi] || bgMask[yi * w + xi]) continue;
         const e = errOf(xi, yi);
         if (e < round.thr) continue;
-        cands.push({ x: xi, y: yi, e });
+        const L = rgbLum(data[yi * w + xi], data[yi * w + xi + 1], data[yi * w + xi + 2]);
+        // 语义是偏好不是硬门槛：中间调/暗部优先，但不放弃范围外的高误差点
+        const prefer = round.key === "finish2" || round.key === "finish3";
+        const inTone = L >= round.tone[0] && L <= round.tone[1];
+        const score = prefer ? e * (inTone ? 1.25 : 0.72) : e;
+        cands.push({ x: xi, y: yi, e, score });
       }
     }
-    cands.sort((a, b) => b.e - a.e);
+    cands.sort((a, b) => b.score - a.score);
     const chosen = [];
     const strokes = [];
     const ops = [];
@@ -1839,6 +1845,7 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
         strokes: strokes.length,
         gap: round.gap,
         threshold: round.thr,
+        tone: round.tone,
         meanErrBefore: Number(prevErr.toFixed(2)),
         meanErrAfter: Number(err.toFixed(2)),
       },
