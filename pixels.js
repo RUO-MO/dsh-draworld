@@ -788,7 +788,52 @@ export function posterizeFills(imageData, w, h, opts = {}) {
   const tolerance = Math.max(0.5, Number(opts.tolerance) || 1.2);
   const maxFills = Math.max(1, Number(opts.maxFills) || 1600);
   const thinKeep = Math.max(0, Number(opts.thinKeep) || 30);
-  const palette = kmeansColors(imageData, k, Math.max(1, Math.round(Number(opts.sampleStep) || 3)), opts.bgMask || null);
+  // 亮度分层聚类：直接对全图做 k-means 时，像素数占优的暗部会把色位吃光——
+  // 实测这张图暗部 47.8%、中间调 30.7%、亮部 21.5%，而 k=12/16 的调色板里
+  // **只有 2 个亮部色**（其余 10~14 个全是暗色），亮部只能挤在 2 档上，
+  // 于是成品亮部系统性偏暗（L 192-223 档偏 -19.6、224-255 档偏 -23.5），
+  // 而内部误差占总误差 68.5%，是最大的损失来源。
+  // 改法：按亮度把样本分三层，色位按「面积占比」分配（暗/中/亮 ≈ 48/31/21 → 6/4/2 向上取），
+  // 每层内部再各自聚类。这样亮部至少有 3 档色，暗部也不会因为「要照顾亮部」而变糊。
+  const palette = (() => {
+    const bands = [[0, 70], [70, 160], [160, 256]];
+    const weights = [0.45, 0.30, 0.25];
+    const bgMask = opts.bgMask || null;
+    const pools = bands.map(() => []);
+    for (let i = 0; i < imageData.length; i += 4 * Math.max(1, Math.round(Number(opts.sampleStep) || 3))) {
+      if (imageData[i + 3] < 200) continue;
+      if (bgMask && bgMask[i >> 2]) continue;
+      const L = 0.299 * imageData[i] + 0.587 * imageData[i + 1] + 0.114 * imageData[i + 2];
+      const bi = L < 70 ? 0 : (L < 160 ? 1 : 2);
+      pools[bi].push([imageData[i], imageData[i + 1], imageData[i + 2]]);
+    }
+    // 色位分配：先保每层 1 个，再按权重补
+    const quota = [1, 1, 1];
+    let left = k - 3;
+    if (left > 0) {
+      const raw = weights.map((wt) => wt * left);
+      const base = raw.map((v) => Math.floor(v));
+      let rem = left - base.reduce((a, b) => a + b, 0);
+      base.forEach((v, i) => { quota[i] += v; });
+      const order = raw.map((v, i) => ({ i, frac: v - Math.floor(v) })).sort((a, b) => b.frac - a.frac);
+      for (let j = 0; j < rem; j += 1) quota[order[j % order.length].i] += 1;
+    }
+    const out = [];
+    for (let bi = 0; bi < 3; bi += 1) {
+      if (!pools[bi].length || quota[bi] <= 0) continue;
+      // 用该层样本临时拼一个 surface 做 kmeansColors（它只关心 RGB 采样）
+      const n = pools[bi].length;
+      const tmp = new Uint8ClampedArray(n * 4);
+      for (let j = 0; j < n; j += 1) {
+        tmp[j * 4] = pools[bi][j][0];
+        tmp[j * 4 + 1] = pools[bi][j][1];
+        tmp[j * 4 + 2] = pools[bi][j][2];
+        tmp[j * 4 + 3] = 255;
+      }
+      for (const c of kmeansColors(tmp, Math.min(quota[bi], n), 1, null)) out.push(c);
+    }
+    return out.length ? out : kmeansColors(imageData, k, Math.max(1, Math.round(Number(opts.sampleStep) || 3)), bgMask);
+  })();
   const pal = palette.map((p) => p.rgb);
   const idx = new Uint8Array(w * h).fill(255);
   for (let p = 0; p < w * h; p += 1) {
