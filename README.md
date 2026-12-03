@@ -345,6 +345,23 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.1.95**：把 whiteMask 的教训写成自动测试。
+
+连续四个版本各漏一条路径（0.1.92 SVG、0.1.93 JSON 体积、0.1.94 restore），光靠「下次注意」没用。新增 `tools/white-mask-test.mjs`，覆盖六条路径：
+
+| # | 路径 | 检查 |
+|---|---|---|
+| 1 | 重建（doc.json 落盘） | 存在 / 是 RLE / `< 3MB` |
+| 2 | 序列化 | RLE run 长度和 == 画布像素 |
+| 3 | 渲染（PNG） | 透明 30~40% |
+| 4 | 导出（SVG） | 含 `<mask>` + `mask="url(#wm)"` |
+| 5 | 快照 / 恢复 | 字段保留 + background 回滚 + 遮罩生效 |
+| 6 | 逐层导出 | `00-composite.png` 带遮罩 |
+
+`package.json` 加了 `npm test`，串起全部六套测试。
+
+**验证了捕获能力**：在临时副本里故意删掉 `migrateDoc` 的透传，测试准确报出 3 项失败——不是"永远绿"的摆设。
+
 **0.1.94**：`restore` 之后白底遮罩丢失。
 
 继续按「把所有消费方列一遍」检查 `whiteMask` 的其余路径——snapshot / restore / migrate。
