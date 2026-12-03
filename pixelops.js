@@ -2338,6 +2338,19 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
   const field = buildDirectionField(cut, Math.max(8, Math.round(step)));
   const bgMask = whiteBackgroundMask(cut);
   const subject = closedSubjectMask(cut, bgMask);
+  // 「所有纯白像素」掩码（含内部白洞）。bgMask 来自 whiteBackgroundMask——从画布边界
+  // flood fill，只覆盖**连通**白底；火焰之间被围住的白缝是内部白洞（15.9 万像素），
+  // 它一个都不含。给色块挖白底孔洞要用这张（见 whiteHoles）。
+  const pureWhite = new Uint8Array(w * h);
+  for (let p = 0, i = 0; p < w * h; p += 1, i += 4) {
+    if (data[i + 3] < 16) continue;
+    const pr = data[i];
+    const pg = data[i + 1];
+    const pb = data[i + 2];
+    const pl = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+    const pc = Math.max(pr, pg, pb) - Math.min(pr, pg, pb);
+    if (pl >= 250 && pc <= 8) pureWhite[p] = 1;
+  }
   const stages = [];
   const allOps = [];
   const processLog = [];
@@ -2455,9 +2468,49 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
       const prepared = part.fills.filter(keepFill);
       const clipped = prepared.flatMap((f) => splitFillByLine(f, lineDil, w, h, lineSum, lineIW, data));
       lineClippedFills += Math.max(0, clipped.length - prepared.length);
+      // 给色块挖「白底孔洞」：色块多边形会跨过参考图里的纯白区（火焰之间、手臂与身体之间）。
+      // 实测「色稿-上装」26.3% 的落笔点在纯白上、全图合计 18.3 万像素。
+      // 用 holes 而不是「把色块切成碎块」——碎块会引入大量新边界（0.1.87 实测 SSIM 降 0.008）。
+      // holes 只挖内部、外轮廓一条不变。
+      const whiteHoles = (f) => {
+        if (!pureWhite || !pureWhite.length) return f;
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const p of f.points) {
+          if (p[0] < x0) x0 = p[0];
+          if (p[0] > x1) x1 = p[0];
+          if (p[1] < y0) y0 = p[1];
+          if (p[1] > y1) y1 = p[1];
+        }
+        x0 = Math.max(0, Math.floor(x0));
+        y0 = Math.max(0, Math.floor(y0));
+        x1 = Math.min(w - 1, Math.ceil(x1));
+        y1 = Math.min(h - 1, Math.ceil(y1));
+        const bw = x1 - x0 + 1;
+        const bh = y1 - y0 + 1;
+        if (bw < 4 || bh < 4) return f;
+        const mask = new Uint8Array(bw * bh);
+        let any = false;
+        for (let y = 0; y < bh; y += 1) {
+          for (let x = 0; x < bw; x += 1) {
+            const gx = x0 + x;
+            const gy = y0 + y;
+            if (!pureWhite[gy * w + gx]) continue;
+            if (!pointInPolygon(gx, gy, f.points)) continue;
+            mask[y * bw + x] = 1;
+            any = true;
+          }
+        }
+        if (!any) return f;
+        const holes = maskToFills(mask, bw, bh, "#ffffff", Math.max(16, Math.round(bw * bh * 0.008)), 1.4)
+          .map((hh) => hh.points.map((q) => [Math.round(q[0] + x0), Math.round(q[1] + y0)]))
+          .filter((hh) => hh.length >= 3);
+        if (!holes.length) return f;
+        return { ...f, holes: [...(f.holes || []), ...holes] };
+      };
+      const holed = clipped.map(whiteHoles);
       if (key === "face") {
-        const bright = clipped.filter((f) => lumOfFill(f) >= FACE_SHADOW_LUM);
-        const shadow = clipped.filter((f) => lumOfFill(f) < FACE_SHADOW_LUM);
+        const bright = holed.filter((f) => lumOfFill(f) >= FACE_SHADOW_LUM);
+        const shadow = holed.filter((f) => lumOfFill(f) < FACE_SHADOW_LUM);
         // 阴影先入 stages（在下），脸后入（在上）
         if (shadow.length) {
           stages.push({
@@ -2480,7 +2533,7 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
         }
         pushFlat("face", name, bright);
       } else {
-        pushFlat(key, name, clipped);
+        pushFlat(key, name, holed);
       }
     }
   }
@@ -2524,6 +2577,8 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
   return {
     stages,
     total,
+    // 合成后统一挡白底用的遮罩（pixels.js rasterDoc 读 doc.whiteMask）
+    whiteMask: pureWhite,
     stats: {
       mode: "closed-loop",
       process: processLog,
@@ -3161,6 +3216,8 @@ export async function runHeadless(kind, params, doc, resolve) {
         ok: true, rect, paths: [], widths: [], lineWidth: null, closed: [], fills: [], palette: [],
         mode: "paint", smooth: null, fit: null, inkRatio: null, lines: 0, points: 0, dropped: 0, headless: true,
         paint: paint.total, paintStages: paint.stages, paintStats: paint.stats,
+        // 合成后要用的白底遮罩（见 pixels.js rasterDoc 里的 doc.whiteMask）
+        whiteMask: paint.whiteMask || null,
       };
     }
     const mask = inkMask(cut.data, cut.w, cut.h, params.threshold);

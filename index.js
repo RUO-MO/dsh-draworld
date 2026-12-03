@@ -4220,6 +4220,13 @@ export function apply(ctx, config = {}) {
             };
             // 13 步管线：role 决定 z 高度与 blend
             if (isPaint && Array.isArray(job.paintStages)) {
+              // 白底遮罩：彩稿色块会跨过参考图的纯白区（火焰之间、手臂与身体之间的白缝）。
+              // 挖 holes 只能管色块那一层，成稿补笔和线稿还会画回来——实测合成后仍有
+              // 51404 个像素落在纯白上。把这个遮罩存进 doc，rasterDoc 合成完统一过滤。
+              // oracle（新口径）：边缘召回 0.522→0.601、细节量 0.618→0.715。
+              if (job.whiteMask && job.whiteMask.length === docs.doc.width * docs.doc.height) {
+                docs.doc.whiteMask = job.whiteMask;
+              }
               for (const stage of job.paintStages) {
                 const role = PAINT_STAGE_ROLE[stage.key] || "base";
                 if (stage.kind === "grade") {

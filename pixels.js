@@ -1428,6 +1428,23 @@ export async function rasterDoc(doc, opts = {}) {
     await renderLayerInto(out, layer);
     i += 1;
   }
+  // 可选的「白底遮罩」：doc.whiteMask 是 Uint8Array(w*h)，为 1 的像素最终输出透明。
+  // 彩稿色块会跨过参考图的纯白区；挖 holes 只能管色块自己那一层，成稿补笔和线稿
+  // 还会再画回来（实测合成后仍有 51404 个像素落在纯白上）。
+  // 在**合成之后**统一遮罩才彻底：oracle 显示这能带来
+  // 边缘召回 0.522→0.601、细节量 0.618→0.715（新口径）。
+  if (doc.whiteMask) {
+    // whiteMask 可能是 Uint8Array，也可能经过 doc JSON 序列化变成 {0:..,1:..} 这种普通对象
+    // （Uint8Array 序列化后不是数组，长度信息会丢）。两种都要认。
+    const wm = doc.whiteMask;
+    const n = out.w * out.h;
+    const get = (i) => (typeof wm[i] === "number" ? wm[i] : 0);
+    let applied = 0;
+    for (let p = 0, di = 0; p < n; p += 1, di += 4) {
+      if (get(p)) { out.data[di + 3] = 0; applied += 1; }
+    }
+    if (applied) out.whiteMaskApplied = applied;
+  }
   return out;
 }
 
