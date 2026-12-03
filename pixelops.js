@@ -753,10 +753,42 @@ function skinComponents(cut) {
   });
   const face = faceLike[0] || comps[0] || null;
   if (face) for (const p of face.pixels) faceMask[p] = 1;
-  const hands = comps
-    .filter((c) => c !== face && c.area >= 80 && c.area < w * h * 0.12)
-    .sort((a, b) => b.area - a.area)
-    .slice(0, 2);
+  // 手不是「面积最大的两个肤色连通域」：脸色/火焰也落在肤色范围里，
+  // 而真实的手被掌纹、阴影切成很多碎块——实测那只伸出的手碎成
+  // 1215/750/181/166/134… 十几个连通域，最大一块只有 1215 像素，排不进前二，
+  // 名额全被火焰占走（可视化上「手」是横跨 [180,96]~[935,1052] 的怪块，
+  // 右边那只手完全没盖到）。
+  // 改法：先把非脸的肤色块按质心距离聚成簇，再按簇总面积取最大两簇。
+  const handClusters = (() => {
+    const cand = comps.filter((c) => c !== face && c.area >= 60 && c.area < w * h * 0.12);
+    const linkR = Math.max(40, Math.round(Math.min(w, h) * 0.12));
+    const clusters = cand.map((c) => ({ parts: [c], area: c.area, cx: c.cx, cy: c.cy }));
+    let merged = true;
+    while (merged) {
+      merged = false;
+      for (let i = 0; i < clusters.length && !merged; i += 1) {
+        for (let j = i + 1; j < clusters.length; j += 1) {
+          if (Math.hypot(clusters[i].cx - clusters[j].cx, clusters[i].cy - clusters[j].cy) > linkR) continue;
+          const a = clusters[i];
+          const b = clusters[j];
+          const total = a.area + b.area;
+          a.cx = (a.cx * a.area + b.cx * b.area) / total;
+          a.cy = (a.cy * a.area + b.cy * b.area) / total;
+          a.area = total;
+          a.parts.push(...b.parts);
+          clusters.splice(j, 1);
+          merged = true;
+          break;
+        }
+      }
+    }
+    return clusters.sort((p, q) => q.area - p.area).slice(0, 2);
+  })();
+  const hands = handClusters.map((c) => {
+    const pixels = [];
+    for (const part of c.parts) pixels.push(...part.pixels);
+    return { pixels, area: c.area, cx: c.cx, cy: c.cy };
+  });
   for (const hand of hands) for (const p of hand.pixels) handMask[p] = 1;
   return { faceMask, handMask, face, hands };
 }
