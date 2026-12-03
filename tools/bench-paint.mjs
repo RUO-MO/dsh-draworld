@@ -44,7 +44,7 @@ const copied = await definition.execute({
   paintColors: flags.colors === undefined ? undefined : Number(flags.colors),
   paintBlocks: flags.blocks === undefined ? undefined : Number(flags.blocks),
   paintBaseMinArea: flags.minarea === undefined ? undefined : Number(flags.minarea),
-  maxStrokes: Number(flags.strokes) || 4000,
+  maxStrokes: flags.strokes === undefined ? undefined : Number(flags.strokes),
   autoCheck: false,
 });
 const ms = Date.now() - t0;

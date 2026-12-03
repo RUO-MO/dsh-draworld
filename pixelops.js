@@ -1952,7 +1952,7 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
     { key: "finish4", name: "成稿-收形", gap: 4, thr: 14, cap: 860, size: 3.5, opacity: 0.66, tone: [0, 255] },
     { key: "finish5", name: "成稿-高光", gap: 3, thr: 16, cap: 320, size: 2.4, opacity: 0.6, tone: [185, 255], blend: "normal" },
   ];
-  const budget = Math.max(600, Math.min(40000, Number(opts.maxStrokes) || 4000));
+  const budget = Math.max(600, Math.min(40000, Number(opts.maxStrokes) || 8000));
   // maxStrokes 要真的是参数：以前五轮上限硬编码合计 2480，预算恒大于它，
   // 所以 maxStrokes=4000 和 12000 出图逐字节相同（工具却回显「已加到 12000」）。
   // 这里按预算给每轮上限和取样间距同时缩放：预算 <= 4000 时 scale=1，
@@ -2245,7 +2245,7 @@ function closedRefineStages(cut, subject, bgMask, field, rect, rnd, baseOps, bas
 function paintClosedLoop(cut, rect, palette, opts = {}) {
   const { w, h, data } = cut;
   const step = Math.max(5, Math.min(40, Math.round(Number(opts.step) || 10)));
-  const maxStrokes = Math.max(200, Math.min(40000, Number(opts.maxStrokes) || 4000));
+  const maxStrokes = Math.max(200, Math.min(40000, Number(opts.maxStrokes) || 8000));
   let seed = 20261201;
   const rnd = () => {
     seed = (seed * 1103515245 + 12345) % 2147483648;
@@ -2435,7 +2435,7 @@ function paintStrokesFromBitmap(cut, rect, palette, opts = {}) {
   const { w, h, data } = cut;
   const enabled = parsePaintStages(opts.stages);
   const step = Math.max(5, Math.min(40, Math.round(Number(opts.step) || 10)));
-  const maxStrokes = Math.max(200, Math.min(40000, Number(opts.maxStrokes) || 4000));
+  const maxStrokes = Math.max(200, Math.min(40000, Number(opts.maxStrokes) || 8000));
   const whiteCut = Math.min(252, Math.max(225, opts.minLum === undefined ? 246 : Number(opts.minLum)));
   let seed = 20261130;
   const rnd = () => {

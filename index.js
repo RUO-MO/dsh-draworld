@@ -441,7 +441,7 @@ const PROTOCOL = `**要复刻一张图，第一条命令就用它，不要自己
 \`paint_canvas action=replicate path="D:\\ref\\xxx.png"\`
 
 它一次做完：按图建画布 → 把参考图压成最底图片层 → 判型（白底线稿→lineart、平涂→flat、其余→paint 14 层栈）→ 跑对应管线 → 关层自检 → 出 diff 覆盖率，返回 \`style / detect / layers / metrics / check / next\`。
-要改精度只动两个数：\`paintStep\`（笔距，默认 10，越小越密）、\`maxStrokes\`（总笔数，默认 4000，paint 才生效）。
+要改精度只动两个数：\`paintStep\`（笔距，默认 10，越小越密）、\`maxStrokes\`（总笔数，默认 8000，paint 才生效）。
 要它自己跑到达标：\`target=0.95 maxRounds=3\`（按相对墨迹覆盖率，自动加笔/缩 step 重跑）；\`rect=[x,y,w,h]\` 只复刻局部。
 \`style=paint|flat|lineart\` 可强制不走判型；\`autoFix=true\` 让线稿/平涂自动补漏；\`autoCheck=false\` 跳过自检省时间。
 导出要分层：\`action=export format=svg|pngs|psd|all\`（SVG 矢量、逐层 PNG、分层 PSD）；面板没开也能导。
@@ -3371,7 +3371,7 @@ export function apply(ctx, config = {}) {
           description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（默认）；paint 完整 14 层栈——构图草稿/精线稿/线稿上色/闭塞线/固有色(拆 5 部件)/一级暗部/二级暗部/铺光/纹理/高光/镭射/氛围/调色，role 自动排 z 序与 blend；只在宿主侧算，有面板也一样。replicate 给 auto 就按参考图自动判（白底线稿→lineart、平涂→flat、其余→paint）。",
         },
         paintStep: { type: "number", description: "copy style=paint: 取样与笔距的基准（像素），默认 10。越小笔触越密，但塑形/过渡层会多。" },
-        maxStrokes: { type: "number", description: "copy style=paint: 总笔数上限，默认 4000。按一级暗部/二级暗部/线稿/高光/闭塞/铺光/纹理/镭射/氛围等权重分，改大就是真变多。" },
+        maxStrokes: { type: "number", description: "copy style=paint: 总笔数上限，默认 8000。按一级暗部/二级暗部/线稿/高光/闭塞/铺光/纹理/镭射/氛围等权重分，改大就是真变多。" },
         paintStages: { type: "string", description: "copy style=paint: 走**旧五步管线**才用。给了它就不走闭环四阶段，只跑其中几步，逗号分隔 base,block,blend,edge,accent,sketch,lineColor,occlusion,lightblock,texture,iridescent,atmosphere,grade。闭环是默认路径，想看单层用 action=view layer=..." },
         paintColors: { type: "number", description: "copy style=paint: 色稿并成几档大色，默认 12（3~16）。中间调多给几档，脸/手/腰带才不会被并掉。" },
         paintBlocks: { type: "number", description: "copy style=paint: 色稿初始块数，默认 220。不足覆盖率会按面积自动补，最多 800 块；整块落在白背景上的色块会被剔除。" },
@@ -4002,7 +4002,7 @@ export function apply(ctx, config = {}) {
                 ...passthrough,
               });
             };
-            const baseStrokes = Number(args.maxStrokes) || 4000;
+            const baseStrokes = Number(args.maxStrokes) || 8000;
             const baseStep = Number(args.paintStep) || 10;
             let copied = await runCopy(baseStrokes, baseStep);
             if (!copied || copied.ok === false) {
