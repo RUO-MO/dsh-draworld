@@ -783,7 +783,7 @@ function bboxOf(pts) {
  * opts.lines=true 时再把色块之间的边界trace成线稿。
  */
 export function posterizeFills(imageData, w, h, opts = {}) {
-  const k = Math.max(2, Math.min(16, Math.round(Number(opts.colors) || 8)));
+  const k = Math.max(2, Math.min(32, Math.round(Number(opts.colors) || 8)));
   const minArea = Math.max(4, Number(opts.minArea) || Math.round((w * h) / 4000));
   const tolerance = Math.max(0.5, Number(opts.tolerance) || 1.2);
   const maxFills = Math.max(1, Number(opts.maxFills) || 1600);

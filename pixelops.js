@@ -1188,7 +1188,11 @@ function paintBaseFromBitmap(cut, rect, opts) {
   // 第二张图 SSIM 0.667→0.690、色差 14.7→13.1。
   // 代价是细节量（1.444→1.355）和脸区（0.622→0.602）小降——
   // 色阶变多后相邻色块被并成一块的数量下降，边界反而更「平」。
-  const colorCount = Math.max(3, Math.min(16, Math.round(Number(opts.baseColors) || 16)));
+  // 色数上限 16 → 32（之前 24/32 都被 `Math.min(16,...)` 钳住，调高是空操作），
+  // 但**默认仍保持 16**：实测把默认提到 24，SSIM 0.541→0.545、色差 18.8→18.5，
+  // 代价是边缘召回 0.525→**0.493**、细节量 0.621→**0.598**——两项核心结构指标各掉 0.02~0.03，
+  // 换 0.004 的 SSIM 不划算。想更细腻可以自己传 paintColors=24。
+  const colorCount = Math.max(3, Math.min(32, Math.round(Number(opts.baseColors) || 16)));
   // 默认先取 220 块；不够 95% 覆盖率就按面积继续补。
   // 上限原来是死写 800：把 paintBaseMinArea 调细时色块能到 1100~3000 个，
   // 全被 800 截掉，等于「更细的色稿」这个参数根本没生效（试过 minArea=60/30/8
