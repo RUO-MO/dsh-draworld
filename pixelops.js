@@ -2358,7 +2358,12 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
   // 先做色阶分析（不是可见阶段），供草稿辅助线和线稿部件标签使用
   const quant = paintBaseFromBitmap(cut, rect, {
     ...opts,
-    bgMask,
+    // 调色板采样要用「含内部白洞」的掩码：bgMask 只含连通到画布边缘的白底，
+    // 而火焰之间被围住的白缝它不含——于是纯白被采进了调色板（实测 16 色里
+    // 有一档 #fffefe / L=254），再被分给脸上本该是暗色的区域，
+    // 成品脸上出现纯白色块（参考处是 #6c6266、#745c5a 这种暗色）。
+    // pureWhiteMask 把内部白洞也算进去，白就不会被当成调色板的一档。
+    bgMask: pureWhite,
     wantEdge: true,
     baseTolerance: opts.baseTolerance === undefined ? 0.95 : opts.baseTolerance,
   });
