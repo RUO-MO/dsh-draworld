@@ -1450,11 +1450,34 @@ export async function rasterDoc(doc, opts = {}) {
   // 在**合成之后**统一遮罩才彻底：oracle 显示这能带来
   // 边缘召回 0.522→0.601、细节量 0.618→0.715（新口径）。
   if (doc.whiteMask) {
-    // whiteMask 可能是 Uint8Array，也可能经过 doc JSON 序列化变成 {0:..,1:..} 这种普通对象
-    // （Uint8Array 序列化后不是数组，长度信息会丢）。两种都要认。
-    const wm = doc.whiteMask;
+    // whiteMask 有三种形态：
+    //   1. "rle:WxH:len,len,..."  —— 现在用的紧凑格式（首段是 0 的个数，交替）
+    //   2. Uint8Array             —— 内存里的原始形态
+    //   3. {0:1,1:1,...}          —— 老文档 JSON 序列化后的逐像素对象（16.7MB 那种）
+    // 全都认，避免新旧文档不一致。
     const n = out.w * out.h;
-    const get = (i) => (typeof wm[i] === "number" ? wm[i] : 0);
+    const wm = doc.whiteMask;
+    let get = null;
+    if (typeof wm === "string" && wm.startsWith("rle:")) {
+      const m = wm.match(/^rle:(\d+)x(\d+):(.*)$/);
+      if (m) {
+        const rw = Number(m[1]);
+        const rh = Number(m[2]);
+        const runs = m[3].split(",").map(Number);
+        if (rw === out.w && rh === out.h) {
+          const buf = new Uint8Array(n);
+          let p = 0;
+          let val = 0;
+          for (const len of runs) {
+            if (val) buf.fill(1, p, Math.min(n, p + len));
+            p += len;
+            val ^= 1;
+          }
+          get = (i) => buf[i];
+        }
+      }
+    }
+    if (!get) get = (i) => (typeof wm[i] === "number" ? wm[i] : 0);
     let applied = 0;
     for (let p = 0, di = 0; p < n; p += 1, di += 4) {
       if (get(p)) { out.data[di + 3] = 0; applied += 1; }

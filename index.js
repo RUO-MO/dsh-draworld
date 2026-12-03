@@ -1611,21 +1611,33 @@ function docToSvg(doc, opts = {}) {
   // 会不一致（实测 48374 像素 / 3.1% 的区域：PNG 是白底，SVG 会把色块画出来）。
   // 这里把 whiteMask 转成 SVG <mask>（白色可见、黑色透明），套在一个
   // <g> 上包住所有图层内容，让两条导出路径对齐。
-  const wm = doc.whiteMask;
-  const hasMask = wm && W > 0 && H > 0 && typeof wm === "object";
-  if (hasMask) {
-    parts.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`);
-  } else {
-    parts.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`);
+  const wmRaw = doc.whiteMask;
+  // whiteMask 现在存成 "rle:WxH:len,len,..." 紧凑格式（首段是 0 的个数，交替），
+  // 也兼容老的 Uint8Array / 逐像素对象。
+  let wmGet = null;
+  if (typeof wmRaw === "string" && wmRaw.startsWith("rle:")) {
+    const m = wmRaw.match(/^rle:(\d+)x(\d+):(.*)$/);
+    if (m && Number(m[1]) === W && Number(m[2]) === H) {
+      const runs = m[3].split(",").map(Number);
+      const buf = new Uint8Array(W * H);
+      let p = 0;
+      let val = 0;
+      for (const len of runs) {
+        if (val) buf.fill(1, p, Math.min(W * H, p + len));
+        p += len;
+        val ^= 1;
+      }
+      wmGet = (i) => buf[i];
+    }
   }
-  if (!opts.transparent) parts.push(`<rect width="${W}" height="${H}" fill="${esc(bg)}"/>`);
+  if (!wmGet && wmRaw && typeof wmRaw === "object") wmGet = (i) => (typeof wmRaw[i] === "number" ? wmRaw[i] : 0);
+  const hasMask = Boolean(wmGet);
   if (hasMask) {
-    // 用逐行 run-length 拼出「非白区域」为白块的 mask，比逐像素矩形小几个数量级
     const rects = [];
     for (let y = 0; y < H; y += 1) {
       let runStart = -1;
       for (let x = 0; x <= W; x += 1) {
-        const inside = x < W && !wm[y * W + x];
+        const inside = x < W && !wmGet(y * W + x);
         if (inside && runStart < 0) runStart = x;
         else if (!inside && runStart >= 0) {
           rects.push(`<rect x="${runStart}" y="${y}" width="${x - runStart}" height="1"/>`);
@@ -1633,8 +1645,13 @@ function docToSvg(doc, opts = {}) {
         }
       }
     }
+    parts.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`);
+    if (!opts.transparent) parts.push(`<rect width="${W}" height="${H}" fill="${esc(bg)}"/>`);
     parts.push(`<mask id="wm" maskUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="${H}"><rect width="${W}" height="${H}" fill="black"/>${rects.join("")}</mask>`);
     parts.push(`<g mask="url(#wm)">`);
+  } else {
+    parts.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`);
+    if (!opts.transparent) parts.push(`<rect width="${W}" height="${H}" fill="${esc(bg)}"/>`);
   }
   for (const layer of doc.layers || []) {
     if (layer.visible === false) continue;
@@ -4254,8 +4271,12 @@ export function apply(ctx, config = {}) {
               // 挖 holes 只能管色块那一层，成稿补笔和线稿还会画回来——实测合成后仍有
               // 51404 个像素落在纯白上。把这个遮罩存进 doc，rasterDoc 合成完统一过滤。
               // oracle（新口径）：边缘召回 0.522→0.601、细节量 0.618→0.715。
-              if (job.whiteMask && job.whiteMask.length === docs.doc.width * docs.doc.height) {
-                docs.doc.whiteMask = job.whiteMask;
+              if (job.whiteMask) {
+                if (typeof job.whiteMask === "string") {
+                  docs.doc.whiteMask = job.whiteMask;
+                } else if (job.whiteMask.length === docs.doc.width * docs.doc.height) {
+                  docs.doc.whiteMask = job.whiteMask;
+                }
               }
               for (const stage of job.paintStages) {
                 const role = PAINT_STAGE_ROLE[stage.key] || "base";

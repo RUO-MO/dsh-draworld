@@ -2583,7 +2583,25 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
     stages,
     total,
     // 合成后统一挡白底用的遮罩（pixels.js rasterDoc 读 doc.whiteMask）
-    whiteMask: pureWhite,
+    // 合成后统一挡白底用的遮罩（pixels.js rasterDoc 读 doc.whiteMask）。
+    // **存成 RLE 字符串而不是 Uint8Array**：直接塞 Uint8Array 的话，JSON 序列化会
+    // 变成 {"0":1,"1":1,...} 这种逐像素键值对——实测 1555200 个条目、doc.json 涨到 16.7MB，
+    // 每次存盘/加载都要处理一百多万个键。RLE 后只有 31195 个 run（50 倍压缩）。
+    whiteMask: (() => {
+      // RLE 编码，**第一段固定是「0 的个数」**（可能为 0），之后 0/1 交替。
+      // 必须显式写这个前导 0 段：如果 mask 以 1 开头而编码器省略前导 0，
+      // 解码时会把第一段当成 0 的长度，整条掩码错位
+      // （实测这种 bug 会让 SSIM 从 0.548 崩到 0.255）。
+      const runs = [0];
+      let prev = 0;
+      for (let p = 0; p < w * h; p += 1) {
+        const v = pureWhite[p] ? 1 : 0;
+        if (v === prev) { runs[runs.length - 1] += 1; continue; }
+        runs.push(1);
+        prev = v;
+      }
+      return `rle:${w}x${h}:${runs.join(",")}`;
+    })(),
     stats: {
       mode: "closed-loop",
       process: processLog,
