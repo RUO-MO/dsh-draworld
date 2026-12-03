@@ -1605,8 +1605,37 @@ function docToSvg(doc, opts = {}) {
   };
   const groups = new Map((doc.groups || []).map((g) => [g.id, g]));
   const parts = [];
-  parts.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`);
+  // 白底遮罩：paint 会在 doc.whiteMask 上记一张「参考图纯白」的像素图，
+  // rasterDoc 合成时按它把像素置透明（PNG / 面板走这条路）。
+  // **SVG 是矢量导出、逐形状输出，天然不吃像素遮罩**——同一份文档导 PNG 和导 SVG
+  // 会不一致（实测 48374 像素 / 3.1% 的区域：PNG 是白底，SVG 会把色块画出来）。
+  // 这里把 whiteMask 转成 SVG <mask>（白色可见、黑色透明），套在一个
+  // <g> 上包住所有图层内容，让两条导出路径对齐。
+  const wm = doc.whiteMask;
+  const hasMask = wm && W > 0 && H > 0 && typeof wm === "object";
+  if (hasMask) {
+    parts.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`);
+  } else {
+    parts.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`);
+  }
   if (!opts.transparent) parts.push(`<rect width="${W}" height="${H}" fill="${esc(bg)}"/>`);
+  if (hasMask) {
+    // 用逐行 run-length 拼出「非白区域」为白块的 mask，比逐像素矩形小几个数量级
+    const rects = [];
+    for (let y = 0; y < H; y += 1) {
+      let runStart = -1;
+      for (let x = 0; x <= W; x += 1) {
+        const inside = x < W && !wm[y * W + x];
+        if (inside && runStart < 0) runStart = x;
+        else if (!inside && runStart >= 0) {
+          rects.push(`<rect x="${runStart}" y="${y}" width="${x - runStart}" height="1"/>`);
+          runStart = -1;
+        }
+      }
+    }
+    parts.push(`<mask id="wm" maskUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="${H}"><rect width="${W}" height="${H}" fill="black"/>${rects.join("")}</mask>`);
+    parts.push(`<g mask="url(#wm)">`);
+  }
   for (const layer of doc.layers || []) {
     if (layer.visible === false) continue;
     const group = layer.groupId ? groups.get(layer.groupId) : null;
@@ -1643,6 +1672,7 @@ function docToSvg(doc, opts = {}) {
     }
     parts.push("</g>");
   }
+  if (hasMask) parts.push("</g>");
   parts.push("</svg>");
   return parts.join("\n");
 }
