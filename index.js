@@ -450,7 +450,7 @@ const PROTOCOL = `**要复刻一张图，第一条命令就用它，不要自己
 
 \`paint_canvas action=replicate path="D:\\ref\\xxx.png"\`
 
-它一次做完：按图建画布 → 把参考图压成最底图片层 → 判型（白底线稿→lineart、平涂→flat、其余→paint 14 层栈）→ 跑对应管线 → 关层自检 → 出 diff 覆盖率，返回 \`style / detect / layers / metrics / check / next\`。
+它一次做完：按图建画布 → 把参考图压成最底图片层 → 判型（白底线稿→lineart、平涂→flat、其余→paint 15 层栈）→ 跑对应管线 → 关层自检 → 出 diff 覆盖率，返回 \`style / detect / layers / metrics / check / next\`。
 要改精度只动两个数：\`paintStep\`（笔距，默认 10，越小越密）、\`maxStrokes\`（总笔数，默认 8000，paint 才生效）。
 要它自己跑到达标：\`target=0.95 maxRounds=3\`（按相对墨迹覆盖率，自动加笔/缩 step 重跑）；\`rect=[x,y,w,h]\` 只复刻局部。
 \`style=paint|flat|lineart\` 可强制不走判型；\`autoFix=true\` 让线稿/平涂自动补漏；\`autoCheck=false\` 跳过自检省时间。
@@ -491,7 +491,7 @@ const PROTOCOL = `**要复刻一张图，第一条命令就用它，不要自己
 
 **最省事的复刻就两条命令**（不需要自己估坐标、算配色、找缺口）：
 - \`action=copy style=anime\`（或 lineart / flat / paint）：自动抽轮廓、按区域配主色、建「色块 / 线稿」两层，描线默认走三次贝塞尔拟合（长弧一条曲线走完，比磨圆更像手画），每根线按量出来的原线宽落笔，并顺带跑一次 compare，直接给出覆盖率；要粗细分层加 \`splitLines=true\`；
-  \`style=paint\` 走**闭环四阶段**（0.1.59 起，按画师顺序，不是先铺色再补草图）：① **草稿**（主体轮廓降采样描 3~5 条粗线 + 色阶边界抽 28 条长结构线 + 主体主轴重心 gesture，铅笔低透明带起收）→ ② **色稿**（按部件拆 \`色稿-头发/上装/下装/道具/手/脸\` 六层，只铺固有色、故意画平）→ ③ **线稿**（按部件自适应：脸/发小窗低阈值、衣料大窗高阈值，窗口内梯度均值/标准差 + 暗部增益 + 双阈值滞后提结构线，断线按同部件/端点/方向合并成一笔并带压感；线色按局部底色自动压暗；不再用全图 top 7%）→ ④ **成稿**（四轮「渲染-做差-补笔」：大关系全画面、中间调优先中间亮度、暗部优先暗区、收形全画面、高光优先亮部；误差大的点按降序取上限、用顺方向场的长笔补，补完再算误差，不降就停）。总笔数默认 4000，\`paintColors\`/\`paintBlocks\` 调色稿密度，\`paintStep\` 调方向场与取样步长。回报 \`computedBy=host\`、\`paintStats\`（含 \`mode: closed-loop\`、四轮误差进出 \`rounds\`、\`meanErr\`）和 \`paintLayers\`。想看单层用 \`action=view layer="色稿-脸" rect=[x,y,w,h] zoom=2\`。显式给 \`paintStages\` 才会退回旧的 14 层五步管线，正常别传。fix 的墨迹补漏不适用于彩稿；用 \`action=check\` 做关层自检和色稿覆盖率检查。
+  \`style=paint\` 走**闭环四阶段**（0.1.59 起，按画师顺序，不是先铺色再补草图）：① **草稿**（主体轮廓降采样描 3~5 条粗线 + 色阶边界抽 28 条长结构线 + 主体主轴重心 gesture，铅笔低透明带起收）→ ② **色稿**（按部件拆 \`色稿-头发/上装/下装/道具/手/面部阴影/脸\` **七层**，只铺固有色、故意画平；其中「面部阴影」是从脸里按亮度拆出来的暗块，排在脸层下面、用 normal 混合——删掉它会让脸区的暗部结构消失）→ ③ **线稿**（按部件自适应：脸/发小窗低阈值、衣料大窗高阈值，窗口内梯度均值/标准差 + 暗部增益 + 双阈值滞后提结构线，断线按同部件/端点/方向合并成一笔并带压感；线色按局部底色自动压暗；不再用全图 top 7%）→ ④ **成稿**（**六轮**「渲染-做差-补笔」：大关系全画面、中间调优先中间亮度、暗部优先暗区、收形全画面、高光优先亮部、结构暗脊专画暗部脊线；误差大的点按降序取上限、用顺方向场的长笔补，补完再算误差，不降就停）。总笔数默认 8000（12000/16000 提 SSIM，代价是耗时翻倍以上），\`paintColors\`/\`paintBlocks\` 调色稿密度，\`paintStep\` 调方向场与取样步长。回报 \`computedBy=host\`、\`paintStats\`（含 \`mode: closed-loop\`、**六轮**误差进出 \`rounds\`、\`meanErr\`）和 \`paintLayers\`。想看单层用 \`action=view layer="色稿-脸" rect=[x,y,w,h] zoom=2\`。显式给 \`paintStages\` 才会退回旧的 14 层五步管线，正常别传。fix 的墨迹补漏不适用于彩稿；用 \`action=check\` 做关层自检和色稿覆盖率检查。
 - \`action=fix target=90 maxRounds=3\`：只看最漏的几块自动补描，到达标或没得补就停，返回每轮数字；落在色块洞里（高光）的缺口会跳过，不会把高光涂掉。
 - \`action=fill x=… y=…\`：点一片区域就按 palette 填色（边界来自已有笔迹，也能手动给 color），不用一笔笔涂；区域里的洞（高光、瞳孔）会按轮廓嵌套挖掉不涂；
 - \`action=select rect=[x,y,w,h]\` 或 \`points=[[x,y]…]\`（套索）把落笔限制在选区里，\`clearSelection=true\` 取消；
@@ -3425,12 +3425,12 @@ export function apply(ctx, config = {}) {
         style: {
           type: "string",
           enum: ["auto", "lineart", "flat", "anime", "paint"],
-          description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（默认）；paint 完整 14 层栈——构图草稿/精线稿/线稿上色/闭塞线/固有色(拆 5 部件)/一级暗部/二级暗部/铺光/纹理/高光/镭射/氛围/调色，role 自动排 z 序与 blend；只在宿主侧算，有面板也一样。replicate 给 auto 就按参考图自动判（白底线稿→lineart、平涂→flat、其余→paint）。",
+          description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（默认）；paint 走**闭环四阶段**，产出 15 层内容层——草稿 / 色稿-头发/上装/下装/道具/手/面部阴影/脸 / 成稿-大关系/中间调/暗部/收形/高光/结构暗脊 / 线稿，role 自动排 z 序与 blend；只在宿主侧算，有面板也一样。给了 paintStages 才退回旧五步管线。replicate 给 auto 就按参考图自动判（白底线稿→lineart、平涂→flat、其余→paint）。",
         },
         paintStep: { type: "number", description: "copy style=paint: 取样与笔距的基准（像素），默认 10。越小笔触越密，但塑形/过渡层会多。" },
         maxStrokes: { type: "number", description: "copy style=paint: 总笔数上限，默认 8000。按一级暗部/二级暗部/线稿/高光/闭塞/铺光/纹理/镭射/氛围等权重分，改大就是真变多。" },
         paintStages: { type: "string", description: "copy style=paint: 走**旧五步管线**才用。给了它就不走闭环四阶段，只跑其中几步，逗号分隔 base,block,blend,edge,accent,sketch,lineColor,occlusion,lightblock,texture,iridescent,atmosphere,grade。闭环是默认路径，想看单层用 action=view layer=..." },
-        paintColors: { type: "number", description: "copy style=paint: 色稿并成几档大色，默认 12（3~16）。中间调多给几档，脸/手/腰带才不会被并掉。" },
+        paintColors: { type: "number", description: "copy style=paint: 色稿并成几档大色，默认 16（3~32）。中间调多给几档，脸/手/腰带才不会被并掉；给到 24 时颜色更准但边缘召回会掉。" },
         paintBlocks: { type: "number", description: "copy style=paint: 色稿初始块数，默认 220。不足覆盖率会按面积自动补，最多 800 块；整块落在白背景上的色块会被剔除。" },
         paintBaseMinArea: { type: "number", description: "copy style=paint: 色稿最小色块像素，默认画布面积/12000（1080×1440 约 130）；脸、手、腰带纹样这些中小色块要留下来。" },
         paintEdgeMinLength: { type: "number", description: "copy style=paint: 收边用色阶边界折线的最短长度，默认 24。" },
@@ -4430,7 +4430,7 @@ export function apply(ctx, config = {}) {
               computedBy: job.computedBy || null,
               metrics: cmp.ok ? cmp.metrics : null,
               hint: (isPaint
-                ? `14 层复刻完成：${summary}；估算覆盖率 ${job.paintStats ? job.paintStats.coveragePct : "?"}%。每层可单独显隐、改 blend/clipTo/hue；只重跑某几步给 paintStages（如 "base,block"），重跑前会自动 snapshot；action=check 可做关层自检。`
+                ? `15 层复刻完成：${summary}；估算覆盖率 ${job.paintStats ? job.paintStats.coveragePct : "?"}%。每层可单独显隐、改 blend/clipTo/hue；只重跑某几步给 paintStages（如 "base,block"），重跑前会自动 snapshot；action=check 可做关层自检。`
                 : `已按 ${style} 复刻：${summary}。`)
                 + (cmp.ok
                   ? `验收覆盖率 ${cmp.metrics.coveragePct}%，多画 ${cmp.metrics.extraPct}%${cmp.metrics.meanColorDiff === null || cmp.metrics.meanColorDiff === undefined ? "" : `，平均色差 ${cmp.metrics.meanColorDiff}`}${cmp.metrics.meanDeltaE === undefined ? "" : `（ΔE≈${cmp.metrics.meanDeltaE}）`}。`
