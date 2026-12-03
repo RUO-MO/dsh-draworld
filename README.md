@@ -345,6 +345,23 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.1.94**：`restore` 之后白底遮罩丢失。
+
+继续按「把所有消费方列一遍」检查 `whiteMask` 的其余路径——snapshot / restore / migrate。
+
+发现 `docs.restore()` 会走 `migrateDoc()`，而它是**逐字段重建**，return 里没列的字段一律丢弃，`whiteMask` 不在其中。
+
+后果：**任何一次 `action=restore` 之后白底遮罩就没了**，画面/导出会把白底重新画出来。
+
+| | 修复前 | 修复后 |
+|---|---|---|
+| 恢复后 `doc.whiteMask` | **undefined** | RLE 字符串保留 |
+| 恢复后导出 PNG 透明占比 | **0.0%** | **35.9%** |
+
+修法：`migrateDoc` 的 return 里透传 `whiteMask`，并校验 RLE 头的尺寸（`WxH` 必须匹配当前画布，否则旧掩码会错位）。
+
+> 这已经是 `whiteMask` 的**第四个**漏网的消费方（PNG 路径 OK、SVG 漏了 0.1.92、JSON 体积爆炸 0.1.93、restore 漏了这里）。**教训升级**：加字段到 document 上时，必须盘一遍「重建 / 序列化 / 渲染 / 导出」四条路径，其中 `migrateDoc` 最容易被忘——它是「逐字段重建」，默认行为就是丢弃。
+
 **0.1.93**：whiteMask 让 doc.json 涨到 16.7MB。
 
 继续逐个检查 `whiteMask` 的消费方（psd / pngs / view），发现一个不是正确性、但同样严重的问题：

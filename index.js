@@ -433,6 +433,16 @@ function migrateDoc(parsed = {}) {
     layers,
     redo,
     selection,
+    // whiteMask 是 paint 记下的「参考图纯白」RLE 字符串，rasterDoc/docToSvg 靠它
+    // 把白底挡掉。**必须在这里透传**：migrateDoc 是重建文档的唯一入口，
+    // 漏掉它的话 restore（以及任何加载路径）之后白底遮罩就没了，
+    // 画面上白底会被重新画出来。只在尺寸没变时保留，避免和旧掩码错位。
+    ...(typeof parsed.whiteMask === "string" && parsed.whiteMask.startsWith(`rle:${width}x${height}:`)
+      ? { whiteMask: parsed.whiteMask }
+      : (parsed.whiteMask && typeof parsed.whiteMask === "object"
+        && parsed.width === width && parsed.height === height
+        ? { whiteMask: parsed.whiteMask }
+        : {})),
   };
 }
 
