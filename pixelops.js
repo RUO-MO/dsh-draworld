@@ -733,7 +733,25 @@ function skinComponents(cut) {
   comps.sort((a, b) => b.area - a.area);
   const faceMask = new Uint8Array(w * h);
   const handMask = new Uint8Array(w * h);
-  const face = comps.find((c) => c.area >= 300 && c.cy < h * 0.52 && c.cx > w * 0.2 && c.cx < w * 0.8) || comps[0] || null;
+  // 选「脸」不能只按面积取第一个：外圈火焰的橙色也落在肤色 YCbCr 范围里，
+  // 而且它是最~大~的连通域（实测 67458 像素、bbox 657×569、横跨 61% 画宽），
+  // 于是 `comps.find(...)` 一上来就把火焰当成脸，真脸（约 2.4 万像素）根本没被选中。
+  // 加两条形状约束：脸是**紧凑**的一块，火焰是细长弧形。
+  //   - 填充率（面积/外框面积）：脸通常 > 0.45，火焰只有 0.18
+  //   - 外框宽度：脸不会横跨超过半个画宽，火焰 657px 超了
+  const faceLike = comps.filter((c) => {
+    const bw = c.bbox.x1 - c.bbox.x0 + 1;
+    const bh = c.bbox.y1 - c.bbox.y0 + 1;
+    const fill = c.area / Math.max(1, bw * bh);
+    const aspect = bw / Math.max(1, bh);
+    return c.area >= 300
+      && c.cy < h * 0.52
+      && c.cx > w * 0.2 && c.cx < w * 0.8
+      && fill >= 0.45
+      && bw <= w * 0.5
+      && aspect >= 0.35 && aspect <= 2.6;
+  });
+  const face = faceLike[0] || comps[0] || null;
   if (face) for (const p of face.pixels) faceMask[p] = 1;
   const hands = comps
     .filter((c) => c !== face && c.area >= 80 && c.area < w * h * 0.12)
