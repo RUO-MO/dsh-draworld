@@ -852,17 +852,30 @@ function splitFillParts(fills, cut) {
     // ——五官本身很小，maskShare 永远凑不到 0.5。
     let nearSkin = false;
     if (inHead && lum < 100) {
-      const reach = Math.max(10, Math.round(Math.min(w, h) * 0.022));
-      for (let y2 = Math.max(0, Math.round(cy) - reach); y2 <= Math.min(h - 1, Math.round(cy) + reach) && !nearSkin; y2 += 2) {
-        for (let x2 = Math.max(0, Math.round(cx) - reach); x2 <= Math.min(w - 1, Math.round(cx) + reach); x2 += 2) {
-          if (faceMask[y2 * w + x2]) { nearSkin = true; break; }
+      // 只给「五官尺度」的暗块开这个口子。`nearSkin` 是 0.1.75 为眼线/眉毛/唇线加的，
+      // 原意是「又小又贴皮肤的暗块」，但没限大小——于是**大片头发**（也黑、也贴着脸）
+      // 全被拉进脸层：实测「色稿-脸」里最大的三块是 #1c171a / #1e191c / #211c1f（近黑），
+      // 只有第四块 #b68a7a 才是真肤色，整层参考均亮度被拉到 48、暗部占比 78%。
+      // 五官通常只占脸框的百分之几，这里用「色块面积 <= 脸外框 18%」拦住头发，
+      // 被拦下的暗块会落到下面的 hair 规则，正好把头发补回去。
+      const faceBoxArea = face ? (face.bbox.x1 - face.bbox.x0 + 1) * (face.bbox.y1 - face.bbox.y0 + 1) : w * h * 0.05;
+      if (fill.area <= faceBoxArea * 0.18) {
+        const reach = Math.max(10, Math.round(Math.min(w, h) * 0.022));
+        for (let y2 = Math.max(0, Math.round(cy) - reach); y2 <= Math.min(h - 1, Math.round(cy) + reach) && !nearSkin; y2 += 2) {
+          for (let x2 = Math.max(0, Math.round(cx) - reach); x2 <= Math.min(w - 1, Math.round(cx) + reach); x2 += 2) {
+            if (faceMask[y2 * w + x2]) { nearSkin = true; break; }
+          }
         }
       }
     }
     let key;
     if (faceShare >= 0.5 || nearSkin) key = "face";
     else if (handShare >= 0.5) key = "hand";
-    else if ((inHead && lum < 100) || (lum < 70 && y < 0.36)) key = "hair";
+    // hair 原来只收「头部区域内 + 很暗」或「画面最上 36% + 很暗」的块。
+    // 上一轮把 nearSkin 限到五官尺度后，那些被拦下来的**贴脸的大片头发**需要有个去处，
+    // 否则会掉进上装。这里把头部区域的深色块（lum<120）也算头发——
+    // 头附近不可能有「深色的上装」，只有头发和发饰。
+    else if ((inHead && lum < 120) || (lum < 70 && y < 0.36)) key = "hair";
     else if (y > 0.62) key = "bottom";
     else if (x < 0.08 || x > 0.92 || (fill.area < total * 0.002 && y < 0.3)) key = "prop";
     else key = "top";
