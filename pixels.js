@@ -800,16 +800,27 @@ export function posterizeFills(imageData, w, h, opts = {}) {
     const weights = [0.45, 0.30, 0.25];
     const bgMask = opts.bgMask || null;
     const pools = bands.map(() => []);
+    // 高饱和色单独成池：按亮度分三层会让「亮度和中间调相近但色相完全不同」的颜色被吞掉。
+    // 实测参考图里有 79068 个饱和红像素（占非白 7.9%，火焰），绝大多数落在中间带（70~160），
+    // 和大量橙棕色一起进 k-means 后被平均成了不饱和的橙棕——
+    // 16 色里只有 1 档红（#aa4f36），连 colors=24 也只有 1 档（#d86b3b）。
+    // 结果火焰被画成灰紫 #b5b3ba（参考处是 #c00000），这是肉眼可见的错误。
+    // 修法：把 chroma 高的样本单独放一个池，保底给 2 个色位。
+    const vivid = [];
     for (let i = 0; i < imageData.length; i += 4 * Math.max(1, Math.round(Number(opts.sampleStep) || 3))) {
       if (imageData[i + 3] < 200) continue;
       if (bgMask && bgMask[i >> 2]) continue;
       const L = 0.299 * imageData[i] + 0.587 * imageData[i + 1] + 0.114 * imageData[i + 2];
       const bi = L < 70 ? 0 : (L < 160 ? 1 : 2);
-      pools[bi].push([imageData[i], imageData[i + 1], imageData[i + 2]]);
+      const rgb3 = [imageData[i], imageData[i + 1], imageData[i + 2]];
+      pools[bi].push(rgb3);
+      const chroma = Math.max(rgb3[0], rgb3[1], rgb3[2]) - Math.min(rgb3[0], rgb3[1], rgb3[2]);
+      if (chroma >= 90) vivid.push(rgb3);
     }
-    // 色位分配：先保每层 1 个，再按权重补
+    // 色位分配：先保每层 1 个 + 高饱和池 2 个，再按权重补
+    const vividQuota = vivid.length >= 200 ? Math.min(2, Math.max(0, k - 3)) : 0;
     const quota = [1, 1, 1];
-    let left = k - 3;
+    let left = k - 3 - vividQuota;
     if (left > 0) {
       const raw = weights.map((wt) => wt * left);
       const base = raw.map((v) => Math.floor(v));
@@ -819,18 +830,23 @@ export function posterizeFills(imageData, w, h, opts = {}) {
       for (let j = 0; j < rem; j += 1) quota[order[j % order.length].i] += 1;
     }
     const out = [];
-    for (let bi = 0; bi < 3; bi += 1) {
-      if (!pools[bi].length || quota[bi] <= 0) continue;
-      // 用该层样本临时拼一个 surface 做 kmeansColors（它只关心 RGB 采样）
-      const n = pools[bi].length;
-      const tmp = new Uint8ClampedArray(n * 4);
-      for (let j = 0; j < n; j += 1) {
-        tmp[j * 4] = pools[bi][j][0];
-        tmp[j * 4 + 1] = pools[bi][j][1];
-        tmp[j * 4 + 2] = pools[bi][j][2];
+    const poolToColors = (pool, n) => {
+      const cnt = Math.min(n, pool.length);
+      if (!cnt) return [];
+      const tmp = new Uint8ClampedArray(pool.length * 4);
+      for (let j = 0; j < pool.length; j += 1) {
+        tmp[j * 4] = pool[j][0];
+        tmp[j * 4 + 1] = pool[j][1];
+        tmp[j * 4 + 2] = pool[j][2];
         tmp[j * 4 + 3] = 255;
       }
-      for (const c of kmeansColors(tmp, Math.min(quota[bi], n), 1, null)) out.push(c);
+      return kmeansColors(tmp, cnt, 1, null);
+    };
+    // 高饱和池先占位，保证火焰那种颜色一定有档位
+    if (vividQuota > 0) out.push(...poolToColors(vivid, vividQuota));
+    for (let bi = 0; bi < 3; bi += 1) {
+      if (!pools[bi].length || quota[bi] <= 0) continue;
+      out.push(...poolToColors(pools[bi], quota[bi]));
     }
     return out.length ? out : kmeansColors(imageData, k, Math.max(1, Math.round(Number(opts.sampleStep) || 3)), bgMask);
   })();
