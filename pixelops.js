@@ -1148,7 +1148,12 @@ function lightenHex(hex, t) {
  */
 function paintBaseFromBitmap(cut, rect, opts) {
   const { w, h, data } = cut;
-  const colorCount = Math.max(3, Math.min(16, Math.round(Number(opts.baseColors) || 12)));
+  // 默认色数 12 → 16：分层之后亮部从 3 档变 4 档（#fffefe/#d3b6a7/#fbe4c7/#f8af61），
+  // 亮部偏差 -22.9→-20.5、色差 21.0→19.3、SSIM 0.518→0.524；
+  // 第二张图 SSIM 0.667→0.690、色差 14.7→13.1。
+  // 代价是细节量（1.444→1.355）和脸区（0.622→0.602）小降——
+  // 色阶变多后相邻色块被并成一块的数量下降，边界反而更「平」。
+  const colorCount = Math.max(3, Math.min(16, Math.round(Number(opts.baseColors) || 16)));
   // 默认先取 220 块；不够 95% 覆盖率就按面积继续补。
   // 上限原来是死写 800：把 paintBaseMinArea 调细时色块能到 1100~3000 个，
   // 全被 800 截掉，等于「更细的色稿」这个参数根本没生效（试过 minArea=60/30/8
