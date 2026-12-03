@@ -2433,13 +2433,55 @@ function paintClosedLoop(cut, rect, palette, opts = {}) {
   };
   const keepFill = (f) => bgShareOf(f) < 0.6;
   const partZ = { hair: 0, top: 1, bottom: 2, prop: 3, hand: 4, face: 5 };
+  // 「搬家」而不是「删除」：脸部件的色块按亮度拆成两层。
+  // 实测脸层里 76% 的面积是 L<100 的暗块——它们不是画错的，是**面部阴影**
+  // （鼻影/眼窝/下颌/头发投影），删掉会让脸部 SSIM 从 0.415 暴跌到 0.330。
+  // 但它们全挂在「脸」名下又让语义变脏（整层参考均亮度只有 68，皮肤应该 150+）。
+  // 正确做法是原样保留这些笔迹、只换层归属：
+  //   暗块 → 色稿-面部阴影（先画，在下）
+  //   亮块 → 色稿-脸（后画，在上，会盖住部分阴影——这正是原来混合的结果）
+  // 顺序很关键：反过来（阴影在上）会压暗脸，实测脸区 0.411→0.384。
+  const lumOfFill = (f) => {
+    const c = String(f.color || "#000000").replace("#", "");
+    const r = parseInt(c.slice(0, 2), 16) || 0;
+    const g = parseInt(c.slice(2, 4), 16) || 0;
+    const b = parseInt(c.slice(4, 6), 16) || 0;
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+  };
+  const FACE_SHADOW_LUM = 100;
   for (const [key, name] of [...CLOSED_PARTS].sort((a, b) => (partZ[a[0]] ?? 9) - (partZ[b[0]] ?? 9))) {
     const part = partByKey.get(key);
     if (part) {
       const prepared = part.fills.filter(keepFill);
       const clipped = prepared.flatMap((f) => splitFillByLine(f, lineDil, w, h, lineSum, lineIW, data));
       lineClippedFills += Math.max(0, clipped.length - prepared.length);
-      pushFlat(key, name, clipped);
+      if (key === "face") {
+        const bright = clipped.filter((f) => lumOfFill(f) >= FACE_SHADOW_LUM);
+        const shadow = clipped.filter((f) => lumOfFill(f) < FACE_SHADOW_LUM);
+        // 阴影先入 stages（在下），脸后入（在上）
+        if (shadow.length) {
+          stages.push({
+            key: "flat-face-shadow",
+            name: "色稿-面部阴影",
+            kind: "fill",
+            brush: null,
+            fills: shadow,
+            outlines: [],
+            parts: [],
+            role: "occlusion",
+            blend: "normal",
+            stats: { items: shadow.length, fills: shadow.length },
+          });
+          processLog.push("色稿-面部阴影");
+          for (const f of shadow) {
+            used.add(f);
+            allOps.push({ kind: "fill", color: f.color, points: f.points, holes: f.holes || [], alpha: 1 });
+          }
+        }
+        pushFlat("face", name, bright);
+      } else {
+        pushFlat(key, name, clipped);
+      }
     }
   }
   // 部件拆分必然覆盖全部色块；只有拆分为空（极端情况）才整块兜底，避免重复铺
