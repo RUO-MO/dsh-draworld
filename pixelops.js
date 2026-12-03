@@ -823,11 +823,28 @@ function splitFillParts(fills, cut) {
   // 所以改成「块数明显不够就补」
   const faceWanted = Math.max(6, Math.round(fills.length * 0.06));
   if (face && parts.face.length < faceWanted) {
+    // 补回条件原来只有「偏红 + 上半身 + 横向居中」，结果**外圈火焰整片被塞进脸**
+    // （火焰是橙色、y<0.55、横向居中，三条全满足）。可视化上一眼就能看到
+    // 「色稿-脸」把火环整个吃掉。
+    // 再加一条：色块必须**贴着真实肤色连通域**（离 faceMask 不超过画布短边的 3%），
+    // 火焰离脸很远，自然被挡在外面。
+    const reach = Math.max(12, Math.round(Math.min(w, h) * 0.03));
+    const touchesSkin = (fill) => {
+      const [fx, fy] = polygonCentroid(fill.points);
+      const fxi = Math.round(fx);
+      const fyi = Math.round(fy);
+      for (let y2 = Math.max(0, fyi - reach); y2 <= Math.min(h - 1, fyi + reach); y2 += 3) {
+        for (let x2 = Math.max(0, fxi - reach); x2 <= Math.min(w - 1, fxi + reach); x2 += 3) {
+          if (faceMask[y2 * w + x2]) return true;
+        }
+      }
+      return false;
+    };
     for (const fill of [...parts.top, ...parts.hair, ...parts.prop]) {
       if (parts.face.length >= faceWanted) break;
       const [r, , b] = hexToRgb(fill.color);
       const [cx, cy] = polygonCentroid(fill.points);
-      if (r - b > 14 && cy / h < 0.55 && Math.abs(cx / w - 0.5) < 0.32) {
+      if (r - b > 14 && cy / h < 0.55 && Math.abs(cx / w - 0.5) < 0.32 && touchesSkin(fill)) {
         parts.face.push(fill);
         parts.top = parts.top.filter((f) => f !== fill);
         parts.hair = parts.hair.filter((f) => f !== fill);
