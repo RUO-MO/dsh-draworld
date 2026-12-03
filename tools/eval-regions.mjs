@@ -1,5 +1,6 @@
 // 分区色差诊断：脸/手/火焰 等区域，参考 vs 成品的平均 RGB、亮度差、色差
 import { loadImage, makeSurface, blitImage } from '../pixels.js';
+import { compositeWhiteInPlace } from './eval-common.mjs';
 
 const outPath = process.argv[2];
 const refPath = process.argv[3] || '参考图-炎帝.png';
@@ -9,6 +10,7 @@ const w = Math.min(ra.width, rb.width);
 const h = Math.min(ra.height, rb.height);
 const A = makeSurface(w, h); blitImage(A, ra, 0, 0, ra.width, ra.height);
 const B = makeSurface(w, h); blitImage(B, rb, 0, 0, rb.width, rb.height);
+compositeWhiteInPlace(B);
 
 const regions = {
   cheek: { x: 495, y: 545, w: 42, h: 46 },

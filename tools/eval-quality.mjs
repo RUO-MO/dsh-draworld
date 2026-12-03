@@ -15,6 +15,21 @@ const A = makeSurface(w, h);
 const B = makeSurface(w, h);
 blitImage(A, imgA, 0, 0, imgA.width, imgA.height);
 blitImage(B, imgB, 0, 0, imgB.width, imgB.height);
+// **必须把成品合成到白底**：导出的 PNG 是透明底，blitImage 后透明像素的 RGB 还是 0（黑）。
+// 不合成的话，任何「挖白洞 / 留透明」的改动都会被评测当成「画了一堆黑」，色差暴涨、SSIM 崩掉——
+// 这个坑在 §7.5 记过（当时实测出 46 万个幽灵黑像素），但这个脚本一直漏了修。
+// 参考图恒有不透明白底（原画是白底画），所以两边都按白底合成，比较才是同一口径。
+const compositeWhite = (s) => {
+  for (let p = 0, i = 0; p < w * h; p += 1, i += 4) {
+    const a = s.data[i + 3] / 255;
+    if (a >= 1) { s.data[i + 3] = 255; continue; }
+    s.data[i] = Math.round(s.data[i] * a + 255 * (1 - a));
+    s.data[i + 1] = Math.round(s.data[i + 1] * a + 255 * (1 - a));
+    s.data[i + 2] = Math.round(s.data[i + 2] * a + 255 * (1 - a));
+    s.data[i + 3] = 255;
+  }
+};
+compositeWhite(B);
 
 const lum = (s) => {
   const L = new Float32Array(w * h);

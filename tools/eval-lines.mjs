@@ -2,6 +2,7 @@
 // 用法：node tools/eval-lines.mjs <线稿层png> [参考图]
 import path from 'node:path';
 import { loadImage, makeSurface, blitImage } from '../pixels.js';
+import { compositeWhiteInPlace } from './eval-common.mjs';
 
 const linePath = process.argv[2];
 const refPath = process.argv[3] || '参考图-炎帝.png';
@@ -11,6 +12,7 @@ const w = Math.min(ra.width, rb.width);
 const h = Math.min(ra.height, rb.height);
 const A = makeSurface(w, h); blitImage(A, ra, 0, 0, ra.width, ra.height);
 const B = makeSurface(w, h); blitImage(B, rb, 0, 0, rb.width, rb.height);
+compositeWhiteInPlace(B);
 
 const lumOf = (s, p) => 0.299 * s.data[p * 4] + 0.587 * s.data[p * 4 + 1] + 0.114 * s.data[p * 4 + 2];
 

@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadImage, makeSurface, blitImage, encodePng } from '../pixels.js';
+import { compositeWhiteInPlace } from './eval-common.mjs';
 
 const outPath = process.argv[2];
 const refPath = process.argv[3] || '参考图-炎帝.png';
@@ -12,6 +13,7 @@ const w = Math.min(a.width, b.width);
 const h = Math.min(a.height, b.height);
 const A = makeSurface(w, h); blitImage(A, a, 0, 0, a.width, a.height);
 const B = makeSurface(w, h); blitImage(B, b, 0, 0, b.width, b.height);
+compositeWhiteInPlace(B);
 
 const lum = (s) => {
   const L = new Float32Array(w * h);

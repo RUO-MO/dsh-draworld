@@ -1,6 +1,7 @@
 // 白缝量化：成品上「参考图有内容、但成品接近纯白」的像素 = 漏白（画家不会留白缝）
 import path from 'node:path';
 import { loadImage, makeSurface, blitImage } from '../pixels.js';
+import { compositeWhiteInPlace } from './eval-common.mjs';
 
 const outPath = process.argv[2];
 const refPath = process.argv[3] || '参考图-炎帝.png';
@@ -10,6 +11,7 @@ const w = Math.min(imgA.width, imgB.width);
 const h = Math.min(imgA.height, imgB.height);
 const A = makeSurface(w, h); blitImage(A, imgA, 0, 0, imgA.width, imgA.height);
 const B = makeSurface(w, h); blitImage(B, imgB, 0, 0, imgB.width, imgB.height);
+compositeWhiteInPlace(B);
 
 let subject = 0, seam = 0, seamDeep = 0;
 const bad = [];
