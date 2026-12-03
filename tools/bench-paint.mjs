@@ -38,7 +38,9 @@ const t0 = Date.now();
 const copied = await definition.execute({
   action: 'copy',
   style: 'paint',
-  paintStep: Number(flags.step) || 10,
+  // 不传就走库默认值（同 paintColors/maxStrokes 的教训：写死默认值会让「改了库默认
+  // 却测不出来」重演）
+  paintStep: flags.step === undefined ? undefined : Number(flags.step),
   // 不传就走库里的默认值（别在这里写死 12，否则库默认值改了这边还按旧值跑，
   // 会出现「改了默认值但指标纹丝不动」的假象）
   paintColors: flags.colors === undefined ? undefined : Number(flags.colors),
