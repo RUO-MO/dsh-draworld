@@ -3301,7 +3301,7 @@ export async function runHeadless(kind, params, doc, resolve) {
       }));
     }
     const fills = flatFills || (wantFill
-      ? regionFillsFromBitmap(cut, edgeTrace, palette, { minFill: params.minFill, maxFills: params.maxFills || 40, rect })
+      ? regionFillsFromBitmap(cut, edgeTrace, palette, { minFill: params.minFill, maxFills: params.maxFills || 200, rect })
       : []);
     return {
       ok: true, rect, paths, widths, lineWidth, closed: t.closed, fills, palette, mode,
@@ -3706,7 +3706,7 @@ export function comparePaintSurfaces(ref, drawn, rect) {
 
 /** 闭合轮廓取内部主色（宿主版：按点在多边形内采样，不依赖 canvas 遮罩）。 */
 function regionFillsFromBitmap(cut, traced, palette, opts = {}) {
-  const minFill = Math.max(20, Number(opts.minFill) || 320);
+  const minFill = Math.max(20, Number(opts.minFill) || 100);
   const maxFills = Math.max(1, Number(opts.maxFills) || 60);
   const cands = traced.paths
     .map((p, i) => ({ pts: p, closed: Boolean(traced.closed && traced.closed[i]), area: polygonArea(p) }))
