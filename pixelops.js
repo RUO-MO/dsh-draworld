@@ -3431,6 +3431,15 @@ export function compareSurfaces(ref, drawn, rect) {
   let covered = 0;
   let extra = 0;
   let sumDiff = 0;
+  // 和 comparePaintSurfaces 同款的 SSIM + 不透明率自检。
+  // action=compare 默认走这个函数（不是 paint 那条），所以两边都要有——
+  // 只加一边的话，用户用 compare 依然看不到「像不像」。
+  const SSIM_BLOCK = 8;
+  const C1 = (0.01 * 255) ** 2;
+  const C2 = (0.03 * 255) ** 2;
+  const blockAcc = new Map();
+  let alphaSum = 0;
+  let alphaN = 0;
   const GRID = 32;
   const cells = new Map();
   for (let y = 0; y < rect.h; y += 1) {
@@ -3441,12 +3450,26 @@ export function compareSurfaces(ref, drawn, rect) {
       const da = dd[si + 3];
       const isRef = ra > 12;
       const isDraw = da > 12;
+      alphaSum += da;
+      alphaN += 1;
       // 参考图是不透明白底 PNG，白背景的 alpha 也是 255。把它当成「该画」的话，
       // 覆盖率会被白底稀释，topGaps 也会全落在空白处（全是没用的噪声）。
       const refWhite = rd[si] > 244 && rd[si + 1] > 244 && rd[si + 2] > 244;
       const isRefInk = isRef && !refWhite;
       if (isRef) refInkAll += 1;
-      if (isRefInk) refInk += 1;
+      if (isRefInk) {
+        refInk += 1;
+        // SSIM 采样：只统计参考真正有内容的像素所在的块（和工具口径一致）
+        const bk = `${Math.floor((rect.y + y) / SSIM_BLOCK)},${Math.floor((rect.x + x) / SSIM_BLOCK)}`;
+        let acc = blockAcc.get(bk);
+        if (!acc) { acc = { n: 0, sa: 0, sb: 0, saa: 0, sbb: 0, sab: 0 }; blockAcc.set(bk, acc); }
+        const la = 0.299 * rd[si] + 0.587 * rd[si + 1] + 0.114 * rd[si + 2];
+        // 成品先合成到白底（透明处 RGB=0，直接当黑会把 SSIM 拉偏）
+        const aa = dd[si + 3] / 255;
+        const lb = (0.299 * dd[si] + 0.587 * dd[si + 1] + 0.114 * dd[si + 2]) * aa + 255 * (1 - aa);
+        acc.n += 1; acc.sa += la; acc.sb += lb;
+        acc.saa += la * la; acc.sbb += lb * lb; acc.sab += la * lb;
+      }
       if (isDraw) drawInk += 1;
       if (isRefInk && isDraw) {
         covered += 1;
@@ -3480,6 +3503,27 @@ export function compareSurfaces(ref, drawn, rect) {
   const gaps = [...cells.values()].sort((a, b) => b.n - a.n).slice(0, 4).map((c) => ({
     x: Math.round(c.x0), y: Math.round(c.y0), w: Math.round(c.x1 - c.x0) + 1, h: Math.round(c.y1 - c.y0) + 1, missed: c.n,
   }));
+  // SSIM（8×8 块）
+  let ssimSum = 0;
+  let ssimN = 0;
+  const blockArea = SSIM_BLOCK * SSIM_BLOCK;
+  for (const acc of blockAcc.values()) {
+    if (acc.n < blockArea * 0.5) continue;
+    const n = acc.n;
+    const ma = acc.sa / n;
+    const mb = acc.sb / n;
+    const va = acc.saa / n - ma * ma;
+    const vb = acc.sbb / n - mb * mb;
+    const cov = acc.sab / n - ma * mb;
+    ssimSum += ((2 * ma * mb + C1) * (2 * cov + C2)) / ((ma * ma + mb * mb + C1) * (va + vb + C2));
+    ssimN += 1;
+  }
+  const ssim = ssimN ? Number((ssimSum / ssimN).toFixed(3)) : null;
+  const alphaCoveragePct = alphaN ? Number((alphaSum / alphaN / 255 * 100).toFixed(1)) : 0;
+  const warnings = [];
+  if (alphaN > 0 && alphaCoveragePct < 5) {
+    warnings.push(`成品几乎全透明（不透明率 ${alphaCoveragePct}%）：确认比较前是否把透明底合成成了白底，否则指标会被「透明当黑」拉低。`);
+  }
   return {
     ok: true,
     dataUrl: dataUrlOf(diff),
@@ -3497,7 +3541,12 @@ export function compareSurfaces(ref, drawn, rect) {
       inkCoveragePct: refInk ? Number(((covered / refInk) * 100).toFixed(1)) : 100,
       extraPct: drawInk ? Number(((extra / drawInk) * 100).toFixed(1)) : 0,
       meanColorDiff: covered ? Number((sumDiff / covered).toFixed(1)) : null,
+      // 结构相似度：这才是「像不像」。覆盖率 68% 不代表画得像。
+      ssim,
+      ssimBlocks: ssimN,
+      alphaCoveragePct,
       topGaps: gaps,
+      ...(warnings.length ? { warnings } : {}),
     },
     headless: true,
   };
@@ -3513,6 +3562,12 @@ export function comparePaintSurfaces(ref, drawn, rect) {
   let drawnPx = 0;
   let covered = 0;
   let extra = 0;
+  // 运行时自检：统计成品的不透明率。
+  // 「透明当黑」这个坑已经踩过两次（0.1.88 的四个评测脚本、0.2.5 新写的 SSIM 逻辑），
+  // 每次表现都是「指标突然掉一大截，但代码看着没错」。与其靠人记住，
+  // 不如在这里直接判定——成品不透明率异常低时把警告带回去。
+  let drawnAlphaSum = 0;
+  let drawnAlphaN = 0;
   let colorSum = 0;
   let colorN = 0;
   // SSIM 用的累加器（8×8 块，均值/方差/协方差）。
@@ -3536,6 +3591,8 @@ export function comparePaintSurfaces(ref, drawn, rect) {
       const isDraw = da > 16;
       if (isRef) refPx += 1;
       if (isDraw) drawnPx += 1;
+      drawnAlphaSum += da;
+      drawnAlphaN += 1;
       // SSIM 采样：只统计「参考有内容」的块（和 eval-quality.mjs 同口径）
       if (isRef) {
         const bk = `${Math.floor((rect.y + y) / SSIM_BLOCK)},${Math.floor((rect.x + x) / SSIM_BLOCK)}`;
@@ -3611,6 +3668,16 @@ export function comparePaintSurfaces(ref, drawn, rect) {
     ssimN += 1;
   }
   const ssim = ssimN ? Number((ssimSum / ssimN).toFixed(3)) : null;
+  // 自检：正常出图的不透明覆盖率不会低到离谱。低于 5% 基本只有两种可能——
+  // 要么真的什么都没画，要么比较时把透明当黑/把通道读错了。
+  const alphaCoveragePct = drawnAlphaN ? Number((drawnAlphaSum / drawnAlphaN / 255 * 100).toFixed(1)) : 0;
+  const warnings = [];
+  if (drawnAlphaN > 0 && alphaCoveragePct < 5) {
+    warnings.push(`成品几乎全透明（不透明率 ${alphaCoveragePct}%）：确认比较前是否把透明底合成成了白底，否则 SSIM/色差会被「透明当黑」拉低。`);
+  }
+  if (ssim !== null && ssim < 0.15 && alphaCoveragePct > 40) {
+    warnings.push(`SSIM 只有 ${ssim} 但成品有内容：检查是否两侧亮度口径不一致（参考可能是 sRGB、成品是线性，或反了）。`);
+  }
   return {
     ok: true,
     dataUrl: dataUrlOf(diff),
@@ -3629,7 +3696,9 @@ export function comparePaintSurfaces(ref, drawn, rect) {
       // 这是这个项目最大的一条教训，之前工具回报里只有覆盖率和色差，用户看不到。
       ssim,
       ssimBlocks: ssimN,
+      alphaCoveragePct,
       topGaps: gaps,
+      ...(warnings.length ? { warnings } : {}),
     },
     headless: true,
   };

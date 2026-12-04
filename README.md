@@ -349,6 +349,19 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.2.6**：运行时自检 + `compare` 也补上 SSIM。
+
+**① 运行时自检**：`comparePaintSurfaces` / `compareSurfaces` 都加了 `alphaCoveragePct`（成品不透明率）和 `warnings`——低于 5% 就警告「透明底可能被当成黑了」。
+
+因为这个坑已经踩过**两次**（0.1.88 的四个评测脚本、0.2.5 新写的 SSIM 逻辑），靠测试守不住运行时逻辑，得让代码自己喊。
+
+**② 发现 0.2.5 的 SSIM 加错位置了**：`action=compare` 默认走 `compareSurfaces`（墨迹口径），不是 `comparePaintSurfaces`。两边都补上后：
+
+| 函数 | SSIM | 口径 |
+|---|---|---|
+| `compareSurfaces`（`compare` 默认） | **0.551** | 全图，与 `eval-quality` 的 0.548 一致 |
+| `comparePaintSurfaces`（paint 用） | **0.734** | 只算参考有内容区（64% 画布） |
+
 **0.2.5**：端到端验收 + 工具回报补 SSIM。
 
 **① 端到端测试**（`tools/e2e-test.mjs`，第八套）：按用户真实流程走 `replicate → 文档结构 → export → view → check → snapshot/restore → 读回导出图`，24 项检查全过。

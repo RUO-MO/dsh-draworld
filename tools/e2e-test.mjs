@@ -113,6 +113,17 @@ console.log('\n# 7. 导出的产物能被再次读回（闭环验证）');
   check('内容不是纯白（不是空白）', white < opaque * 0.1, `纯白占 ${(white / Math.max(1, opaque) * 100).toFixed(1)}%`);
 }
 
+console.log('\n# 8. 比较结果自带质量自检（0.2.6）');
+{
+  // 「透明当黑」踩过两次（0.1.88 评测脚本、0.2.5 的 SSIM）。这里验运行时自检。
+  const r = await def.execute({ action: 'compare' });
+  const m = r.metrics || {};
+  check('compare 返回 alphaCoveragePct', typeof m.alphaCoveragePct === 'number', `${m.alphaCoveragePct}%`);
+  check('正常出图不应有警告', !m.warnings || m.warnings.length === 0, JSON.stringify(m.warnings || []));
+  check('正常出图不透明率合理（>40%）', Number(m.alphaCoveragePct) > 40, `${m.alphaCoveragePct}%`);
+  check('返回 ssim', typeof m.ssim === 'number', m.ssim);
+}
+
 console.log('');
 if (failures.length) {
   console.log(`FAILED ${failures.length}: ${failures.join(', ')}`);
