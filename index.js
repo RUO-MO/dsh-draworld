@@ -3426,7 +3426,7 @@ export function apply(ctx, config = {}) {
         style: {
           type: "string",
           enum: ["auto", "lineart", "flat", "anime", "paint"],
-          description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（默认）；paint 走**闭环四阶段**，产出 15 层内容层——草稿 / 色稿-头发/上装/下装/道具/手/面部阴影/脸 / 成稿-大关系/中间调/暗部/收形/高光/结构暗脊 / 线稿，role 自动排 z 序与 blend；只在宿主侧算，有面板也一样。给了 paintStages 才退回旧五步管线。replicate 给 auto 就按参考图自动判（白底线稿→lineart、平涂→flat、其余→paint）。",
+          description: "copy: 复刻风格。lineart 只出线稿；flat 只出区域色块；anime 出线稿+色块（copy 的默认值）；paint 走**闭环四阶段**，产出 15 层内容层——草稿 / 色稿-头发/上装/下装/道具/手/面部阴影/脸 / 成稿-大关系/中间调/暗部/收形/高光/结构暗脊 / 线稿，role 自动排 z 序与 blend；只在宿主侧算，有面板也一样。给了 paintStages 才退回旧五步管线。**注意 `auto` 只在 `replicate` 里真的做判型**（白底线稿→lineart、平涂→flat、其余→paint）；`copy` 的 `auto` 等同不传，走 anime。",
         },
         paintStep: { type: "number", description: "copy style=paint: 取样与笔距的基准（像素），默认 10。越小笔触越密，但塑形/过渡层会多。" },
         maxStrokes: { type: "number", description: "copy style=paint: 总笔数上限，默认 8000。按一级暗部/二级暗部/线稿/高光/闭塞/铺光/纹理/镭射/氛围等权重分，改大就是真变多。" },
