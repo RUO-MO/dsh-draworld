@@ -4246,6 +4246,10 @@ export function apply(ctx, config = {}) {
               maxLines: args.maxLines,
               colors: args.colors,
               minFill: args.minFill,
+              // maxFills 之前只传给 posterize，没传给 copy——而 anime 色块正是走 copy 的
+              // regionFillsFromBitmap，默认硬编码 40 块，导致 anime 覆盖率只有 14%
+              // （paint 是 63%）。这是本项目第五次「参数在 schema 里、就是不生效」。
+              maxFills: args.maxFills,
               smooth: args.smooth,
               fit: args.fit === undefined ? true : args.fit === true,
               fitStep: args.fitStep,
