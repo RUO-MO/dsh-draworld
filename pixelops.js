@@ -3285,7 +3285,7 @@ export async function runHeadless(kind, params, doc, resolve) {
     }
     // flat 用色阶连通域直接出块（不依赖描线闭合；线稿交给 lineart/anime）
     let flatFills = null;
-    if (params.style === "flat") {
+    if (params.style === "flat" || params.style === "anime") {
       const pf = posterizeFills(cut.data, cut.w, cut.h, {
         colors: Math.max(2, Math.min(12, Number(params.colors) || 6)),
         minArea: Math.max(30, Number(params.minFill) || 200),
