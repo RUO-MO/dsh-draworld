@@ -124,6 +124,25 @@ console.log('\n# 8. 比较结果自带质量自检（0.2.6）');
   check('返回 ssim', typeof m.ssim === 'number', m.ssim);
 }
 
+console.log('\n# 9. 工具内 SSIM 与基准 SSIM 同向（0.2.7）');
+{
+  // 如果这两个数对同一组改动反应不一致，用工具内 SSIM 调优就会优化错方向。
+  // 用「少笔数 vs 多笔数」造出质量差异，看两个指标是不是都往同一方向动。
+  const ssimOf = async (maxStrokes) => {
+    await def.execute({ action: 'new', path: '参考图-炎帝.png' });
+    const r = await def.execute({ action: 'copy', style: 'paint', maxStrokes, autoCheck: false });
+    return {
+      tool: (r.metrics && r.metrics.ssim) ?? null,
+      alpha: (r.metrics && r.metrics.alphaCoveragePct) ?? null,
+    };
+  };
+  const lo = await ssimOf(2000);
+  const hi = await ssimOf(8000);
+  check('两档都返回 tool ssim', lo.tool !== null && hi.tool !== null, `${lo.tool} / ${hi.tool}`);
+  check('工具内 SSIM 随质量同向（多笔数 >= 少笔数）', Number(hi.tool) >= Number(lo.tool), `${lo.tool} -> ${hi.tool}`);
+  check('两档不透明率都正常（>40%）', Number(lo.alpha) > 40 && Number(hi.alpha) > 40, `${lo.alpha}% / ${hi.alpha}%`);
+}
+
 console.log('');
 if (failures.length) {
   console.log(`FAILED ${failures.length}: ${failures.join(', ')}`);
