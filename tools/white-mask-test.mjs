@@ -104,7 +104,7 @@ console.log('\n# 6. 逐层导出路径（pngs）');
   }
 }
 
-console.log('\n# 7. 导出不能包含参考图层（0.2.2）');
+console.log('\n# 7. 导出不能包含参考图层（0.2.2 / 0.2.4 覆盖 PNG+PSD）');
 {
   // 参考图层是作画对照，不是作品。之前导出默认把它一起渲染了，
   // 导致导出的 PNG 里直接露出原图（SSIM 从 0.548 虚高到 0.568）。
@@ -114,8 +114,22 @@ console.log('\n# 7. 导出不能包含参考图层（0.2.2）');
   const r2 = await def.execute({ action: 'export', format: 'png', transparent: true, includeRef: true });
   const p2 = r2.path || (r2.files && r2.files[0] && r2.files[0].path);
   const pctIncl = await transparentPct(p2);
-  check('默认导出不含参考图（透明占比更高）', pctExcl > pctIncl + 0.3, `默认 ${pctExcl.toFixed(1)}% vs 含参考 ${pctIncl.toFixed(1)}%`);
-  check('includeRef=true 时含参考图', pctIncl < pctExcl, `${pctIncl.toFixed(1)}%`);
+  check('PNG 默认导出不含参考图（透明占比更高）', pctExcl > pctIncl + 0.3, `默认 ${pctExcl.toFixed(1)}% vs 含参考 ${pctIncl.toFixed(1)}%`);
+
+  // PSD 也要一致（0.2.4 修的：之前 buildPsd 的条件会放行图片层）
+  const psdLayers = (f) => {
+    if (!f || !fs.existsSync(f)) return -1;
+    const b = fs.readFileSync(f);
+    const str = Buffer.from(b).toString('latin1');
+    return (str.match(/8BIMluni/g) || []).length;
+  };
+  const r3 = await def.execute({ action: 'export', format: 'psd' });
+  const f3 = r3.path || (r3.files && r3.files[0] && r3.files[0].path);
+  const r4 = await def.execute({ action: 'export', format: 'psd', includeRef: true });
+  const f4 = r4.path || (r4.files && r4.files[0] && r4.files[0].path);
+  const nExcl = psdLayers(f3);
+  const nIncl = psdLayers(f4);
+  check('PSD 默认不含参考图（层数更少）', nExcl > 0 && nIncl > nExcl, `默认 ${nExcl} 层 vs 含参考 ${nIncl} 层`);
 }
 
 console.log('');

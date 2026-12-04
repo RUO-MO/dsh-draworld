@@ -349,6 +349,12 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.2.4**：PSD 导出也含参考图层。
+
+`buildPsd` 的过滤条件是 `!(layer.strokes||[]).length && !layer.image`——图片层因为有 `image` 反而被放行，导出的 PSD 里多一层参考图（16 层 vs 应有的 15 层）。
+
+PNG/SVG 在 0.2.2 已修，**PSD 漏了**：三条导出路径口径不一致。改为一致（默认排除、`includeRef` 显式包含），并加进 `white-mask-test.mjs` 第 7 项，现在同时验 PNG 和 PSD。
+
 **0.2.3**：`view` 会漏出参考图层。
 
 `action=view` 的 crop 路径用整份 doc 渲染，参考图层会露出来——实测影响 **20,456 像素（2.05%）**。

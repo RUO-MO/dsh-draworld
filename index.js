@@ -3840,7 +3840,14 @@ export function apply(ctx, config = {}) {
             }
             if (formats.includes("psd")) {
               const target = path.join(saveDir, `画界-${stamp}.psd`);
-              const psd = await buildPsd(mod, docs.doc, dir, Boolean(args.transparent));
+              // 和 PNG/SVG 保持一致：默认不包含参考图层。
+              // buildPsd 自己的条件是 `!(layer.strokes||[]).length && !layer.image`，
+              // 图片层因为有 image 会被放进去——三条导出路径口径不一致。
+              // 同样支持 includeRef 显式要参考图。
+              const psdDoc = args.includeRef
+                ? docs.doc
+                : { ...docs.doc, layers: (docs.doc.layers || []).filter((l) => !l.image) };
+              const psd = await buildPsd(mod, psdDoc, dir, Boolean(args.transparent));
               writeFileSync(target, psd);
               files.push({ format: "psd", path: target });
             }
