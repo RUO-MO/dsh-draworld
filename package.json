@@ -1,6 +1,6 @@
 {
   "name": "@xenra/dsh-draworld",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "星染世界：DeepSeek Harness 里的一块真画布: a right-sidebar canvas tab plus a paint_canvas tool, so the model and the human draw on the same document.",
   "type": "module",
   "license": "MIT",
@@ -38,7 +38,7 @@
   "scripts": {
     "version:bump": "node tools/bump-version.mjs",
     "version:watch": "node tools/watch-version.mjs",
-    "test": "node tools/tool-smoke.mjs && node tools/layer-render-test.mjs && node tools/group-test.mjs && node tools/migrate-test.mjs && node tools/flat-test.mjs && node tools/white-mask-test.mjs"
+    "test": "node tools/tool-smoke.mjs && node tools/layer-render-test.mjs && node tools/group-test.mjs && node tools/migrate-test.mjs && node tools/flat-test.mjs && node tools/white-mask-test.mjs && node tools/desc-consistency-test.mjs"
   },
   "files": [
     "index.js",
