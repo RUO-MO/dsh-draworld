@@ -143,6 +143,23 @@ console.log('\n# 9. 工具内 SSIM 与基准 SSIM 同向（0.2.7）');
   check('两档不透明率都正常（>40%）', Number(lo.alpha) > 40 && Number(hi.alpha) > 40, `${lo.alpha}% / ${hi.alpha}%`);
 }
 
+console.log('\n# 10. fix 的适用边界（0.3.5）');
+{
+  // paint 全栈上 fix 应被拒绝（墨迹补漏会把彩稿画脏）
+  await def.execute({ action: 'new', path: '参考图-炎帝.png' });
+  await def.execute({ action: 'copy', style: 'paint', maxStrokes: 3000, autoCheck: false });
+  const rPaint = await def.execute({ action: 'fix', target: 90, maxRounds: 1 });
+  check('paint 画布上 fix 被拒绝', rPaint.ok === false, `ok=${rPaint.ok}`);
+  check('拒绝信息给出替代方案', /copy style=paint|action=check/.test(String(rPaint.error || '')), '');
+
+  // anime 画布上 fix 应该能用。
+  // 曾经这里被误判成 paint（判据匹配了「线稿」层名，而 anime 也有线稿层）——见 §3.42。
+  await def.execute({ action: 'new', path: '参考图-炎帝.png' });
+  await def.execute({ action: 'copy', style: 'anime', autoCheck: false });
+  const rAnime = await def.execute({ action: 'fix', target: 60, maxRounds: 1 });
+  check('anime 画布上 fix 不被拒绝', rAnime.ok !== false, rAnime.error || 'ok');
+}
+
 console.log('');
 if (failures.length) {
   console.log(`FAILED ${failures.length}: ${failures.join(', ')}`);

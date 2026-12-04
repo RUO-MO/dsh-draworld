@@ -4518,12 +4518,19 @@ export function apply(ctx, config = {}) {
           case "fix": {
             // paint 全栈画布的「缺口」是彩稿覆盖/色差，不是墨迹漏描；
             // 用 trace 往 5 层里补黑线只会画脏，直接让调用方去重跑对应层。
-            // 闭环四阶段的层名是「草稿 / 色稿-* / 线稿 / 成稿-*」，同样要挡住
-            if (args.layer === undefined && docs.doc.layers.some((l) => /^(固有色|色稿|一级暗部|二级暗部|精线稿|线稿上色|闭塞线|铺光大关系|材质纹理|镭射反光|氛围光效|调色调整|草稿|线稿|成稿)/.test(l.name))) {
+            //
+            // 判据必须看**整套层**而不是单个层名：原来只匹配「线稿 / 草稿 / 成稿」这些名字，
+            // 结果 anime 画布（层名只有 图片 / 绘画 / 色块 / 线稿）里的「线稿」也会命中，
+            // 于是 fix 在 anime 上被整块拒绝——实测确实如此（§3.42）。
+            // 改成：**同时**有「色稿-*」或「成稿-*」才算 paint 全栈，
+            // 这两个前缀只有闭环四阶段才会产出，anime/flat/lineart 都不会有。
+            const isPaintStack = docs.doc.layers.some((l) => /^色稿-/.test(l.name))
+              || docs.doc.layers.some((l) => /^成稿-/.test(l.name));
+            if (args.layer === undefined && isPaintStack) {
               return {
                 ok: false,
                 revision: docs.revision,
-                error: "这是 paint 全栈画布：fix 的墨迹补漏不适合彩稿。用 copy style=paint paintStages=... rect=... 局部重跑，或 action=check 看层/覆盖率。",
+                error: "这是 paint 全栈画布：fix 的墨迹补漏不适合彩稿。用 copy style=paint rect=... 局部重跑，或 action=check 看层/覆盖率。",
               };
             }
             const rect = parseRect(args.rect, docs.doc.width, docs.doc.height);
