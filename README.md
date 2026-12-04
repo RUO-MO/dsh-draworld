@@ -349,6 +349,18 @@ GET  /canvas-api/diagnostics    工具/路由/文档/绑定/任务队列/版本�
 默认目录是宿主进程的 `.dsh-draworld`；想换位置可在 `cordis.patch.yml` 的 `config.dir` 指定，或在画布设置里改缓存目录。
 
 ## 版本与发布
+**0.2.5**：端到端验收 + 工具回报补 SSIM。
+
+**① 端到端测试**（`tools/e2e-test.mjs`，第八套）：按用户真实流程走 `replicate → 文档结构 → export → view → check → snapshot/restore → 读回导出图`，24 项检查全过。
+
+**② 一个重要缺口**：`replicate` 的 `metrics` 里只有 `coveragePct` / `meanColorDiff`，**用户拿不到「像不像」**——而这个项目最大的教训正是「覆盖率 68% 不代表画得像」。
+
+把 `eval-quality.mjs` 的 8×8 块 SSIM 移植进 `comparePaintSurfaces`，现在 `metrics.ssim` 有值（**0.734**），并写进工具描述：**看 SSIM 而不是看覆盖率**。
+
+> 踩坑：第一版算出来 **0.322**，因为成品是透明底、透明处 RGB=0 被当成黑了（0.1.88 修过同一个坑）。合成白底后 0.734。
+
+> 口径说明：工具内的 SSIM 只算参考有内容的区域（约 64% 画布），所以高于全图口径的 0.548。两个数都对，含义不同。
+
 **0.2.4**：PSD 导出也含参考图层。
 
 `buildPsd` 的过滤条件是 `!(layer.strokes||[]).length && !layer.image`——图片层因为有 `image` 反而被放行，导出的 PSD 里多一层参考图（16 层 vs 应有的 15 层）。

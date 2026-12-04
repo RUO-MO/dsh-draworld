@@ -3515,6 +3515,15 @@ export function comparePaintSurfaces(ref, drawn, rect) {
   let extra = 0;
   let colorSum = 0;
   let colorN = 0;
+  // SSIM 用的累加器（8×8 块，均值/方差/协方差）。
+  // 加这个是因为：用户跑完 replicate 只看到 coveragePct / meanColorDiff，
+  // 不知道「像不像」。而这个项目最大的教训就是「覆盖率 68% 不代表画得像」——
+  // tools/eval-quality.mjs 里早有 SSIM，但工具回报里没有，用户看不到。
+  const SSIM_BLOCK = 8;
+  const C1 = (0.01 * 255) ** 2;
+  const C2 = (0.03 * 255) ** 2;
+  const lumOf = (d, i) => 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+  const blockAcc = new Map();
   const GRID = 32;
   const cells = new Map();
   for (let y = 0; y < rect.h; y += 1) {
@@ -3527,6 +3536,19 @@ export function comparePaintSurfaces(ref, drawn, rect) {
       const isDraw = da > 16;
       if (isRef) refPx += 1;
       if (isDraw) drawnPx += 1;
+      // SSIM 采样：只统计「参考有内容」的块（和 eval-quality.mjs 同口径）
+      if (isRef) {
+        const bk = `${Math.floor((rect.y + y) / SSIM_BLOCK)},${Math.floor((rect.x + x) / SSIM_BLOCK)}`;
+        let acc = blockAcc.get(bk);
+        if (!acc) { acc = { n: 0, sa: 0, sb: 0, saa: 0, sbb: 0, sab: 0 }; blockAcc.set(bk, acc); }
+        const la = lumOf(rd, si);
+        // 成品要**先合成到白底**再算亮度：导出/画布是透明底，透明处 RGB=0（黑），
+        // 直接把 0 当亮度会把 SSIM 拉到 0.32 这种离谱值（0.1.88 修过同一个坑）。
+        const da2 = dd[di + 3] / 255;
+        const lb = (0.299 * dd[di] + 0.587 * dd[di + 1] + 0.114 * dd[di + 2]) * da2 + 255 * (1 - da2);
+        acc.n += 1; acc.sa += la; acc.sb += lb;
+        acc.saa += la * la; acc.sbb += lb * lb; acc.sab += la * lb;
+      }
       if (isRef && isDraw) {
         covered += 1;
         const dist = (Math.abs(rd[si] - dd[di]) + Math.abs(rd[si + 1] - dd[di + 1]) + Math.abs(rd[si + 2] - dd[di + 2])) / 3;
@@ -3572,6 +3594,23 @@ export function comparePaintSurfaces(ref, drawn, rect) {
   const gaps = [...cells.values()].sort((a, b) => b.n - a.n).slice(0, 4).map((c) => ({
     x: Math.round(c.x0), y: Math.round(c.y0), w: Math.round(c.x1 - c.x0) + 1, h: Math.round(c.y1 - c.y0) + 1, missed: c.n,
   }));
+  // 算 SSIM：只取「块内样本足够」的块（>= 50% 满），和 eval-quality.mjs 同口径
+  let ssimSum = 0;
+  let ssimN = 0;
+  const blockArea = SSIM_BLOCK * SSIM_BLOCK;
+  for (const acc of blockAcc.values()) {
+    if (acc.n < blockArea * 0.5) continue;
+    const n = acc.n;
+    const ma = acc.sa / n;
+    const mb = acc.sb / n;
+    const va = acc.saa / n - ma * ma;
+    const vb = acc.sbb / n - mb * mb;
+    const cov = acc.sab / n - ma * mb;
+    const s = ((2 * ma * mb + C1) * (2 * cov + C2)) / ((ma * ma + mb * mb + C1) * (va + vb + C2));
+    ssimSum += s;
+    ssimN += 1;
+  }
+  const ssim = ssimN ? Number((ssimSum / ssimN).toFixed(3)) : null;
   return {
     ok: true,
     dataUrl: dataUrlOf(diff),
@@ -3586,6 +3625,10 @@ export function comparePaintSurfaces(ref, drawn, rect) {
       extraPct: drawnPx ? Number(((extra / drawnPx) * 100).toFixed(1)) : 0,
       meanColorDiff: colorN ? Number((colorSum / colorN).toFixed(1)) : null,
       meanDeltaE: colorN ? Number((((colorSum / colorN) / 255) * 100).toFixed(1)) : null,
+      // SSIM 才是「像不像」的指标。覆盖率 68% 不代表画得像——
+      // 这是这个项目最大的一条教训，之前工具回报里只有覆盖率和色差，用户看不到。
+      ssim,
+      ssimBlocks: ssimN,
       topGaps: gaps,
     },
     headless: true,

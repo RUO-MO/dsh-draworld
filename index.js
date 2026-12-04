@@ -505,7 +505,7 @@ const PROTOCOL = `**要复刻一张图，第一条命令就用它，不要自己
   不用自己估坐标。\`threshold\` 调深浅（照片给 0.3~0.5）、\`tolerance\` 调概括程度（默认 2.5）。
 - \`action=palette k=6\` → 参考图主色和占比，配色别猜 hex。
 - \`action=view layer="线稿" rect=… zoom=2\` → 看自己画的那一块对不对。
-- \`action=compare\` → 差分图（品红=参考有而你没画，青=你画多了）+ 数值（\`coveragePct\`、\`extraPct\`、\`meanColorDiff\`、\`topGaps\` 最漏的几块）。\`coveragePct\` 往 90+ 推，\`extraPct\` 压下去，就是收敛。
+- \`action=compare\` → 差分图（品红=参考有而你没画，青=你画多了）+ 数值（\`coveragePct\`、\`extraPct\`、\`meanColorDiff\`、\`ssim\`、\`topGaps\` 最漏的几块）。**看 \`ssim\` 而不是 \`coveragePct\`**——覆盖率 68% 不代表画得像，这个项目最大的教训就是「填满了但不像」。\`ssim\` 只在参考有内容的区域算（约 64% 画布），所以通常高于全图口径的 SSIM。
 - 一笔要多处对称就用 \`mirror="x"\` 或 \`"y"\`；一次补很多笔用 \`batches=[…]\`。
 - 大面积改写前先 \`action=snapshot label="上色前"\`，画崩了 \`action=restore\` 整幅回退（比逐笔 undo 干净）。
 
@@ -4453,7 +4453,7 @@ export function apply(ctx, config = {}) {
                 ? `15 层复刻完成：${summary}；估算覆盖率 ${job.paintStats ? job.paintStats.coveragePct : "?"}%。每层可单独显隐、改 blend/clipTo/hue；只重跑某几步给 paintStages（如 "base,block"），重跑前会自动 snapshot；action=check 可做关层自检。`
                 : `已按 ${style} 复刻：${summary}。`)
                 + (cmp.ok
-                  ? `验收覆盖率 ${cmp.metrics.coveragePct}%，多画 ${cmp.metrics.extraPct}%${cmp.metrics.meanColorDiff === null || cmp.metrics.meanColorDiff === undefined ? "" : `，平均色差 ${cmp.metrics.meanColorDiff}`}${cmp.metrics.meanDeltaE === undefined ? "" : `（ΔE≈${cmp.metrics.meanDeltaE}）`}。`
+                  ? `验收覆盖率 ${cmp.metrics.coveragePct}%，多画 ${cmp.metrics.extraPct}%${cmp.metrics.meanColorDiff === null || cmp.metrics.meanColorDiff === undefined ? "" : `，平均色差 ${cmp.metrics.meanColorDiff}`}${cmp.metrics.meanDeltaE === undefined ? "" : `（ΔE≈${cmp.metrics.meanDeltaE}）`}${cmp.metrics.ssim === null || cmp.metrics.ssim === undefined ? "" : `，**结构相似度 SSIM ${cmp.metrics.ssim}**（只在参考有内容的区域算，是「像不像」最该看的数）`}。`
                   : "（验收没跑成，稍后 action=compare 再看）")
                 + (isPaint ? "想更细就给更小的 paintStep 或更大的 maxStrokes；fix 的墨迹补漏不适用于彩稿。" : "想补差距就 action=fix。"),
             };
