@@ -3355,6 +3355,7 @@ export function apply(ctx, config = {}) {
         height: { type: "number", description: "canvas: 新高度 16~4096。" },
         background: { type: "string", description: "canvas: 背景色 #rrggbb。" },
         transparent: { type: "boolean", description: "export: 导出透明底那份（PNG/PNG 序列；PSD 合成层放白底）。" },
+        includeRef: { type: "boolean", description: "export: 默认不导出参考图/图片层（那是作画对照，不是作品）。需要连参考图一起导（做对比图）就传 true。" },
         format: { type: "string", description: "export: png（默认）/ svg（分层矢量）/ pngs（逐层 PNG 序列）/ all。psd 仅显式兼容、不验证也不含在 all 里。" },
         formats: { type: "array", items: { type: "string" }, description: "export: 一次导出多种，如 [\"png\",\"svg\",\"psd\"]。" },
         outDir: { type: "string", description: "export: pngs 的输出目录；path 在单格式时也可直接当目录。" },
@@ -3769,7 +3770,14 @@ export function apply(ctx, config = {}) {
             if (formats.length === 0) formats.push("png");
             const mod = await import("./pixels.js");
             const renderHost = async () => {
-              const docSurf = await mod.rasterDoc(docs.doc, { resolve: (f) => path.resolve(dir, f) });
+              // 导出默认**不包含参考图/图片层**：那是作画时的对照底稿，
+              // 不是作品的一部分。实测导出的 PNG 里参考图层 opacity=1、blend=normal，
+              // 会直接露出原图（14,134 个像素），拿去当成品用就是「把参考图也导出来了」。
+              // 需要连参考图一起导（比如做对比图）显式给 includeRef=true。
+              const layersForExport = args.includeRef
+                ? (docs.doc.layers || [])
+                : (docs.doc.layers || []).filter((l) => !l.image);
+              const docSurf = await mod.rasterDoc({ ...docs.doc, layers: layersForExport }, { resolve: (f) => path.resolve(dir, f) });
               let out = docSurf;
               if (!args.transparent) {
                 const hex = String(docs.doc.background || "#ffffff").replace("#", "");

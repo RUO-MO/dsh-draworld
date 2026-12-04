@@ -104,6 +104,20 @@ console.log('\n# 6. 逐层导出路径（pngs）');
   }
 }
 
+console.log('\n# 7. 导出不能包含参考图层（0.2.2）');
+{
+  // 参考图层是作画对照，不是作品。之前导出默认把它一起渲染了，
+  // 导致导出的 PNG 里直接露出原图（SSIM 从 0.548 虚高到 0.568）。
+  const r = await def.execute({ action: 'export', format: 'png', transparent: true });
+  const p = r.path || (r.files && r.files[0] && r.files[0].path);
+  const pctExcl = await transparentPct(p);
+  const r2 = await def.execute({ action: 'export', format: 'png', transparent: true, includeRef: true });
+  const p2 = r2.path || (r2.files && r2.files[0] && r2.files[0].path);
+  const pctIncl = await transparentPct(p2);
+  check('默认导出不含参考图（透明占比更高）', pctExcl > pctIncl + 0.3, `默认 ${pctExcl.toFixed(1)}% vs 含参考 ${pctIncl.toFixed(1)}%`);
+  check('includeRef=true 时含参考图', pctIncl < pctExcl, `${pctIncl.toFixed(1)}%`);
+}
+
 console.log('');
 if (failures.length) {
   console.log(`FAILED ${failures.length}: ${failures.join(', ')}`);
