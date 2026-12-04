@@ -3445,6 +3445,7 @@ export function apply(ctx, config = {}) {
         maxRounds: { type: "number", description: "fix / replicate: 最多迭代几轮，默认 3（上限 5）。" },
         refLayer: { type: "string", description: "copy / fix: 用哪一个图片层当参考图，默认第一张可见图片层。" },
         forceHeadless: { type: "boolean", description: "像素任务强制走宿主侧引擎（copy style=paint / posterize 本来就固定走宿主）。回报里的 computedBy 写 host 或 panel，两条路径行为不一致时用这个对比排查。" },
+        hideRef: { type: "boolean", description: "view: 默认显示参考图层（作画时对照用）。要看「只有自己画的」就传 true——参考图会漏出来干扰判断，实测影响约 2% 的像素。" },
         mode: {
           type: "string",
           enum: ["edge", "center"],
@@ -3892,6 +3893,10 @@ export function apply(ctx, config = {}) {
               rect,
               zoom: args.zoom === undefined ? 1 : Number(args.zoom),
               layer: args.layer === undefined ? null : args.layer,
+              // view 默认**显示参考图层**（作画时要对照），但评估自己画得怎么样时
+              // 参考图会漏出来干扰判断——实测影响 20456 像素（2.05%）。
+              // 传 hideRef=true 看「只有自己画的」。
+              hideRef: args.hideRef === true,
             }, undefined, args.forceHeadless === true);
             if (!job.ok) return { ok: false, error: job.error, revision: docs.revision };
             const file = writePng(job.dataUrl, "view");

@@ -3112,12 +3112,16 @@ export async function runHeadless(kind, params, doc, resolve) {
   if (kind === "crop") {
     const rect = clampRect(params.rect, W, H);
     const zoom = Math.max(1, Math.min(8, Math.round(Number(params.zoom) || 1)));
+    // hideRef：只看自己画的，不叠参考图层。
+    // view 默认显示参考图（作画对照需要），但评估画得如何时它会漏出来
+    // （实测影响 20456 个像素 / 2.05%），容易高估自己的画。
+    const baseDoc = params.hideRef ? { ...doc, layers: (doc.layers || []).filter((l) => !l.image) } : doc;
     let surf;
     if (params.layer) {
-      const one = { ...doc, layers: (doc.layers || []).filter((l) => l.id === params.layer || l.name === params.layer) };
+      const one = { ...baseDoc, layers: (baseDoc.layers || []).filter((l) => l.id === params.layer || l.name === params.layer) };
       surf = await rasterDoc(one, { resolve });
     } else {
-      surf = await rasterDoc(doc, { resolve });
+      surf = await rasterDoc(baseDoc, { resolve });
     }
     const cut = cropSurface(surf, rect);
     const zoomed = zoomSurface(cut, zoom);
