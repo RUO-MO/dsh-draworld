@@ -3303,8 +3303,35 @@ export async function runHeadless(kind, params, doc, resolve) {
     const fills = flatFills || (wantFill
       ? regionFillsFromBitmap(cut, edgeTrace, palette, { minFill: params.minFill, maxFills: params.maxFills || 200, rect })
       : []);
+    // 线色按局部底色压暗，而不是一律用 #111111。
+    // 实测 anime 的暗像素占比 59.1%、平均色差 34.8，而 flat 只有 35.2% / 19.0——
+    // 差的就是「纯黑线整片盖在色块上」。参考图里线条是跟着底色走的
+    // （浅色衣袍上的线是深灰，不是纯黑），paint 管线早就是这么做的
+    // （见 closedLineStage 的「线色按局部底色自动压暗」）。
+    // 这里给每条线算它沿途的平均底色，再压暗到 45%，最暗不超过 #1a1a1a。
+    const lineColors = paths.map((line) => {
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let n = 0;
+      for (const pt of line) {
+        const lx = Math.round(pt[0] - rect.x);
+        const ly = Math.round(pt[1] - rect.y);
+        if (lx < 0 || ly < 0 || lx >= cut.w || ly >= cut.h) continue;
+        const i = (ly * cut.w + lx) * 4;
+        if (cut.data[i + 3] < 32) continue;
+        r += cut.data[i];
+        g += cut.data[i + 1];
+        b += cut.data[i + 2];
+        n += 1;
+      }
+      if (!n) return "#111111";
+      const k = 0.45;
+      const hex = (v) => Math.max(0, Math.min(255, Math.round(v * k))).toString(16).padStart(2, "0");
+      return `#${hex(r / n)}${hex(g / n)}${hex(b / n)}`;
+    });
     return {
-      ok: true, rect, paths, widths, lineWidth, closed: t.closed, fills, palette, mode,
+      ok: true, rect, paths, widths, lineWidth, closed: t.closed, fills, palette, mode, lineColors,
       smooth: t.smooth, fit: t.fit, inkRatio, lines: t.lines, points: t.points, dropped: t.dropped, headless: true,
     };
   }

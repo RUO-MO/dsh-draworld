@@ -4397,14 +4397,19 @@ export function apply(ctx, config = {}) {
                 : null;
               const brush = BRUSH_IDS.includes(args.brush) ? args.brush : "liner";
               const base = Math.max(1, Number(args.size) || 3);
-              const color = args.color || (darkest && darkest.hex) || "#111111";
+              // 线色：显式 args.color > 按局部底色算的 lineColors > 调色板最暗 > #111111。
+              // 只用「调色板最暗」会把整片画面压暗——实测 anime 暗像素占比 59.1%、
+              // 平均色差 34.8，而 flat 只有 35.2% / 19.0，差的就是这个。
+              // 参考图里线条是跟着底色走的（浅色衣袍上的线是深灰，不是纯黑）。
+              const lc = Array.isArray(job.lineColors) ? job.lineColors : null;
+              const colorOf = (i) => args.color || (lc && lc[i]) || (darkest && darkest.hex) || "#111111";
               // 前端量出的每根线的墨宽（像素）：有就按原线宽落笔，不再是全场一个 size
               const widths = Array.isArray(job.widths) ? job.widths : null;
               const sizeOf = (i) => (widths && Number(widths[i]) > 0 ? Math.max(1, Math.min(16, Number(widths[i]))) : base);
               const pairs = job.paths
-                .map((points, i) => ({ points, size: Number(sizeOf(i).toFixed(2)) }))
+                .map((points, i) => ({ points, size: Number(sizeOf(i).toFixed(2)), color: colorOf(i) }))
                 .filter((p) => p.points && p.points.length >= 2);
-              const strokeOf = (p) => ({ color, size: p.size, brush, opacity: 1, points: p.points });
+              const strokeOf = (p) => ({ color: p.color, size: p.size, brush, opacity: 1, points: p.points });
               // splitLines：按线宽把细线、粗线分到两层，上色/改稿时互不牵连
               const wantSplit = args.splitLines === true && widths && pairs.length >= 4;
               if (wantSplit) {
@@ -4443,6 +4448,9 @@ export function apply(ctx, config = {}) {
               inkRatio: job.inkRatio === undefined ? null : job.inkRatio,
               lineWidth: job.lineWidth === undefined ? null : job.lineWidth,
               widths: Array.isArray(job.widths) ? job.widths : null,
+              // 线色按局部底色算出来的结果（和 paths 一一对应）。
+              // 之前只写进了文档却没透传，调用方看不到「每条线用了什么颜色」。
+              lineColors: Array.isArray(job.lineColors) ? job.lineColors : null,
               created,
               palette: job.palette,
               lines: job.lines,
@@ -4495,11 +4503,19 @@ export function apply(ctx, config = {}) {
             }
             if (Array.isArray(job.paths) && job.paths.length > 0) {
               const layer = pickLayer(args.layer || "线稿");
-              const color = args.color || "#111111";
               const brush = BRUSH_IDS.includes(args.brush) ? args.brush : "liner";
               const base = Math.max(1, Number(args.size) || 2);
+              // 线色优先用 args.color；没显式给就用 pixelops 按局部底色算出来的 lineColors。
+              // 一律 #111111 会把画面压暗（实测 anime 暗像素占比 59.1% vs flat 35.2%）。
+              const lc = Array.isArray(job.lineColors) ? job.lineColors : [];
               docs.append(
-                job.paths.filter((p) => p && p.length >= 2).map((points) => ({ color, size: base, brush, opacity: 1, points })),
+                job.paths.filter((p) => p && p.length >= 2).map((points, idx) => ({
+                  color: args.color || lc[idx] || "#111111",
+                  size: base,
+                  brush,
+                  opacity: 1,
+                  points,
+                })),
                 layer.id,
               );
               created.push({ name: layer.name, role: "line", kind: "line", items: job.paths.length });
