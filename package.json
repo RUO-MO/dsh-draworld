@@ -1,7 +1,7 @@
 {
   "name": "@xenra/dsh-draworld",
-  "version": "0.4.1",
-  "description": "星染世界：DeepSeek Harness 里的一块真画布: a right-sidebar canvas tab plus a paint_canvas tool, so the model and the human draw on the same document.",
+  "version": "0.5.0",
+  "description": "画界：一块真画布。既能作为 DeepSeek Harness 插件的左栏画板/右栏标签页，也能用 desktop/ 里的壳独立成桌面应用（带过程回放，可隐藏参考底图）。",
   "type": "module",
   "license": "MIT",
   "author": "RUO-MO",
@@ -36,6 +36,8 @@
     "./package.json": "./package.json"
   },
   "scripts": {
+    "desktop": "node desktop/launch.mjs",
+    "desktop:debug": "node desktop/launch.mjs --no-window",
     "version:bump": "node tools/bump-version.mjs",
     "version:watch": "node tools/watch-version.mjs",
     "test": "node tools/tool-smoke.mjs && node tools/layer-render-test.mjs && node tools/group-test.mjs && node tools/migrate-test.mjs && node tools/flat-test.mjs && node tools/white-mask-test.mjs && node tools/desc-consistency-test.mjs && node tools/e2e-test.mjs"
@@ -63,5 +65,8 @@
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
+  },
+  "devDependencies": {
+    "electron": "^33.4.11"
   }
 }

@@ -2481,6 +2481,100 @@ window.__ModuleLoader__.load({
       };
     }
 
+    /**
+     * 回放专用渲染器：每层一张离屏画布，笔画只往上追加，每帧只做「贴层」。
+     *
+     * 为什么不每帧直接 renderDoc：一份四千笔的稿子全量重画要十几秒，回放根本没法看。
+     * 拆成两件事之后——画笔画（每笔只画一次）、合成画面（十几张 drawImage）——播放就顺了；
+     * 往回拖的时候才需要清空重放一次。
+     */
+    function makeReplayRenderer(canvas, doc, entries, opts = {}) {
+      const withImages = opts.withImages !== false;
+      const w = Math.max(1, Math.round(doc.width || 1024));
+      const hgt = Math.max(1, Math.round(doc.height || 1024));
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== hgt) canvas.height = hgt;
+      const BLEND = {
+        normal: 'source-over',
+        multiply: 'multiply',
+        screen: 'screen',
+        overlay: 'overlay',
+        'soft-light': 'soft-light',
+        'linear-dodge': 'lighter',
+      };
+      // 图片层（参考图/底图）不进离屏：它在「隐藏底图」时要整层消失，单独合成更直接
+      const allLayers = layersOf(doc).filter((l) => l.visible !== false);
+      const layers = allLayers.filter((l) => !(l.image && l.image.file));
+      const bufs = new Map();
+      const bufOf = (id) => {
+        let c = bufs.get(id);
+        if (!c) {
+          c = surface(w, hgt);
+          bufs.set(id, c);
+        }
+        return c;
+      };
+      let drawn = 0;
+      const appendTo = (n) => {
+        const target = Math.min(Math.max(0, n | 0), entries.length);
+        for (let i = drawn; i < target; i += 1) {
+          const e = entries[i];
+          if (!e || !e.stroke) continue;
+          paintStroke(bufOf(e.layerId).getContext('2d'), e.stroke);
+        }
+        drawn = target;
+      };
+      const wipe = () => {
+        for (const c of bufs.values()) clearCanvas(c);
+        drawn = 0;
+      };
+      const compose = () => {
+        const g = canvas.getContext('2d');
+        if (!g) return;
+        g.save();
+        g.globalCompositeOperation = 'source-over';
+        g.globalAlpha = 1;
+        g.clearRect(0, 0, w, hgt);
+        g.fillStyle = doc.background || '#ffffff';
+        g.fillRect(0, 0, w, hgt);
+        g.restore();
+        // 按文档层序合成：图片层直接贴（可被「隐藏底图」跳过），笔画层贴离屏
+        for (const layer of allLayers) {
+          const opacity = layer.opacity === undefined ? 1 : Number(layer.opacity);
+          if (!opacity) continue;
+          if (layer.image && layer.image.file) {
+            if (!withImages) continue;
+            g.save();
+            g.globalAlpha = Math.max(0, Math.min(1, opacity));
+            drawImageLayer(g, layer.image);
+            g.restore();
+            continue;
+          }
+          const buf = bufs.get(layer.id);
+          if (!buf) continue;
+          g.save();
+          g.globalAlpha = Math.max(0, Math.min(1, opacity));
+          g.globalCompositeOperation = BLEND[layer.blend] || 'source-over';
+          g.drawImage(buf, 0, 0);
+          g.restore();
+        }
+      };
+      return {
+        seek(n) {
+          if (n < drawn) wipe();
+          appendTo(n);
+          compose();
+        },
+        dispose() {
+          for (const c of bufs.values()) {
+            c.width = 1;
+            c.height = 1;
+          }
+          bufs.clear();
+        },
+      };
+    }
+
     /** 形状工具：把起止点变成一条笔迹（矩形/椭圆用折线多点闭合）。 */
     function shapePoints(tool, a, b) {
       const p = (x, y, pr = 0.9) => [Math.round(x), Math.round(y), pr];
@@ -2691,6 +2785,12 @@ window.__ModuleLoader__.load({
       // 图层不透明度拖动时先用本地值显示，等宿主回包（700ms 轮询）再对齐，不然滑块会跳
       const [optOpacity, setOptOpacity] = React.useState(null);
       const [playing, setPlaying] = React.useState(false);
+      /**
+       * 回放面板状态。null 表示没在回放。
+       * 独立版要的是「像画世界那样能看过程」：暂停、拖进度、调速、以及最要紧的一条
+       * —— 回放时可以把底图（导入的参考图/图片层）藏掉，只看自己画了什么。
+       */
+      const [replay, setReplay] = React.useState(null);
       /** 宿主查到的版本信息：有新版本时在标题旁边挂一枚提示。 */
       const [updateInfo, setUpdateInfo] = React.useState(null);
       const [applying, setApplying] = React.useState(false);
@@ -3117,6 +3217,23 @@ window.__ModuleLoader__.load({
         if (playing || spaceRef.current || evt.button === 1) return;
         evt.currentTarget.setPointerCapture?.(evt.pointerId);
         const p = posOf(evt);
+        if (tool === 'picker') {
+          // 吸管取的是"屏幕上看到的颜色"（含底图和混合结果），跟所见一致
+          const canvas = canvasRef.current;
+          const g = canvas.getContext('2d');
+          if (!g) return;
+          const x = Math.max(0, Math.min(canvas.width - 1, p[0]));
+          const y = Math.max(0, Math.min(canvas.height - 1, p[1]));
+          try {
+            const d = g.getImageData(x, y, 1, 1).data;
+            const hex = `#${[d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+            setColor(hex);
+            setTool('brush');
+          } catch {
+            /* 跨域污染等情况取不到就算了 */
+          }
+          return;
+        }
         if (tool === 'brush') {
           dragRef.current = { mode: 'free', points: [p] };
         } else {
@@ -3223,6 +3340,120 @@ window.__ModuleLoader__.load({
         }
       };
 
+      /**
+       * 导出 PNG。按文档尺寸另起一张离屏画，不受当前缩放/平移影响 ——
+       * 画布上看到的是"视图"，导出的必须是"整幅"。
+       */
+      const [busyNote, setBusyNote] = React.useState(null);
+      const exportingRef = React.useRef(false);
+      const exportPng = async (opts = {}) => {
+        const doc = docRef.current;
+        if (!doc) return null;
+        // 连按两次 Ctrl+S 会同时跑两份离屏渲染，抢同一批 scratch 画布 → 后一份报错
+        if (exportingRef.current) {
+          setBusyNote('上一张还在导出，稍等一下…');
+          return null;
+        }
+        exportingRef.current = true;
+        setBusyNote('正在导出…');
+        try {
+          const off = surface(doc.width, doc.height);
+          renderDoc(off, doc, { withBackground: opts.transparent !== true });
+          const dataUrl = off.toDataURL('image/png');
+          const r = await fetch(`${API}/save-image`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              dataUrl,
+              name: opts.name || '画界',
+              dir: opts.dir,
+              overwrite: opts.overwrite === true,
+            }),
+          });
+          const j = await r.json();
+          setBusyNote(j && j.ok ? `已导出：${j.path}` : ((j && j.error) || `导出失败（HTTP ${r.status}）`));
+          return j;
+        } catch (e) {
+          setBusyNote(`导出失败：${(e && e.message) || e}`);
+          return null;
+        } finally {
+          exportingRef.current = false;
+        }
+      };
+
+      /** 新建画布：问一下尺寸，然后让宿主重建（现有内容会被清掉，所以先确认）。 */
+      const newCanvas = async () => {
+        const doc = docRef.current;
+        const cur = doc ? `${doc.width}x${doc.height}` : '1330x1773';
+        const raw = window.prompt('新建画布尺寸（宽x高，像素）', cur);
+        if (!raw) return;
+        const m = /(\d{2,4})\s*[x×*,，]\s*(\d{2,4})/i.exec(raw.trim());
+        if (!m) {
+          setBusyNote('尺寸要写成 1920x1080 这样');
+          return;
+        }
+        const width = Math.max(16, Math.min(4096, Number(m[1])));
+        const height = Math.max(16, Math.min(4096, Number(m[2])));
+        if (doc && (doc.layers || []).some((l) => (l.strokes || []).length > 0)) {
+          if (!window.confirm(`当前画面会被清掉（${doc.width}×${doc.height} → ${width}×${height}），继续？`)) return;
+        }
+        setBusyNote('正在新建…');
+        try {
+          const r = await fetch(`${API}/new`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ width, height, background: (doc && doc.background) || '#ffffff' }),
+          });
+          const j = await r.json();
+          setBusyNote(j && j.ok ? `新建好了：${width}×${height}` : ((j && j.error) || '新建失败'));
+        } catch {
+          setBusyNote('新建失败');
+        }
+      };
+
+      // 快捷键：和画世界/PS 的习惯对齐，别让人拿鼠标点着找工具
+      React.useEffect(() => {
+        const onKey = (evt) => {
+          const tag = (evt.target && evt.target.tagName) || '';
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || evt.target?.isContentEditable) return;
+          const key = String(evt.key || '').toLowerCase();
+          const mod = evt.ctrlKey || evt.metaKey;
+          if (mod && key === 'z') {
+            evt.preventDefault();
+            onOp(evt.shiftKey ? 'redo' : 'undo');
+            return;
+          }
+          if (mod && key === 'y') {
+            evt.preventDefault();
+            onOp('redo');
+            return;
+          }
+          if (mod && key === 's') {
+            evt.preventDefault();
+            exportPng({});
+            return;
+          }
+          if (mod || evt.altKey) return;
+          const map = { b: 'brush', e: 'eraser', i: 'picker', l: 'line', r: 'rect', o: 'ellipse' };
+          if (map[key]) {
+            evt.preventDefault();
+            setTool(map[key]);
+            return;
+          }
+          if (key === '[') {
+            evt.preventDefault();
+            setSize((v) => Math.max(1, Math.round(v * 0.8)));
+            return;
+          }
+          if (key === ']') {
+            evt.preventDefault();
+            setSize((v) => Math.min(400, Math.max(v + 1, Math.round(v * 1.25))));
+          }
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [onOp]);
+
       /** 选一张本机图片 → 宿主存进 images/ → 压成最底下的图片层（图层 1）。 */
       const importImage = async (evt) => {
         const input = evt.target;
@@ -3251,29 +3482,161 @@ window.__ModuleLoader__.load({
         }
       };
 
-      // 回放：按全局顺序逐笔重画，节奏按笔数自适应
-      const replay = () => {
+      // 回放：打开面板逐笔重放。真正推进进度的是下面两个 effect，
+      // 这里只负责把「有哪些笔」拍平一次。
+      const startReplay = () => {
         const doc = docRef.current;
         if (!doc || playing) return;
         const entries = flattenStrokes(doc);
         if (entries.length === 0) return;
-        const step = Math.max(1, Math.ceil(entries.length / 90));
-        let n = 0;
+        setReplay({ open: true, playing: true, step: 0, total: entries.length, speed: 1, hideBase: false });
         setPlaying(true);
-        renderDoc(canvasRef.current, docAtStep(doc, entries, 0));
-        const tick = () => {
-          n += step;
-          if (n >= entries.length) {
-            renderDoc(canvasRef.current, doc);
-            replayRef.current = null;
-            setPlaying(false);
-            return;
-          }
-          renderDoc(canvasRef.current, docAtStep(doc, entries, n));
-          replayRef.current = setTimeout(tick, 60);
-        };
-        replayRef.current = setTimeout(tick, 80);
       };
+
+      /** 退出回放：把画面恢复成「当前文档完整渲染」（底图也回来）。 */
+      const closeReplay = () => {
+        setReplay(null);
+        setPlaying(false);
+        const cell = replayRenderRef.current;
+        if (cell) {
+          cell.renderer.dispose();
+          replayRenderRef.current = null;
+        }
+        const doc = docRef.current;
+        if (doc) renderDoc(canvasRef.current, doc);
+      };
+
+      // 回放渲染器（按层离屏，见 makeReplayRenderer）。换文档、换底图开关才重建。
+      const replayRenderRef = React.useRef(null);
+
+      // 进度 / 隐藏底图一变就推进画面。回放只看不改，真实文档一直是原来那份。
+      React.useEffect(() => {
+        if (!replay || !replay.open) return;
+        const doc = docRef.current;
+        if (!doc) return;
+        // hideBase：回放时把导入的图片层（参考图/底图）整层去掉，只留笔画
+        const src = doc;
+        const entries = flattenStrokes(src);
+        const withImages = !replay.hideBase;
+        const sig = `${src.width}x${src.height}|${entries.length}|${withImages ? 'with' : 'hide'}|${revRef.current}`;
+        let cell = replayRenderRef.current;
+        if (!cell || cell.sig !== sig) {
+          if (cell) cell.renderer.dispose();
+          cell = { sig, renderer: makeReplayRenderer(canvasRef.current, src, entries, { withImages }) };
+          replayRenderRef.current = cell;
+        }
+        cell.renderer.seek(replay.step);
+      }, [replay]);
+
+      // 推进播放：笔多的图一次多走几笔，整段控制在十几秒
+      React.useEffect(() => {
+        if (!replay || !replay.open || !replay.playing) return undefined;
+        const chunk = Math.max(1, Math.ceil(replay.total / 240));
+        const ms = Math.max(16, Math.round(55 / (replay.speed || 1)));
+        const id = setInterval(() => {
+          setReplay((r) => {
+            if (!r || !r.open || !r.playing) return r;
+            const next = r.step + chunk;
+            if (next >= r.total) return { ...r, step: r.total, playing: false };
+            return { ...r, step: next };
+          });
+        }, ms);
+        return () => clearInterval(id);
+      }, [replay && replay.open, replay && replay.playing, replay && replay.speed, replay && replay.total]);
+
+      const replayBtnStyle = {
+        border: '1px solid rgba(255,255,255,0.18)',
+        background: 'rgba(255,255,255,0.10)',
+        color: '#fff',
+        borderRadius: 8,
+        cursor: 'pointer',
+        font: 'inherit',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+      };
+
+      /** 回放条：浮在画板下方，深色底，不占布局。 */
+      const replayBar = replay && replay.open
+        ? h('div', {
+          style: {
+            position: 'fixed',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            bottom: 26,
+            zIndex: 60,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            padding: '9px 14px',
+            borderRadius: 14,
+            background: 'rgba(22,22,26,0.90)',
+            color: '#fff',
+            boxShadow: '0 10px 34px rgba(0,0,0,0.32)',
+            font: '12px/1.4 system-ui, "Microsoft YaHei", sans-serif',
+            minWidth: 580,
+            backdropFilter: 'blur(6px)',
+          },
+        },
+          h('button', {
+            type: 'button',
+            title: replay.playing ? '暂停' : '播放',
+            style: { ...replayBtnStyle, width: 34, height: 30, fontSize: 14 },
+            onClick: () => setReplay((r) => (r ? { ...r, playing: !r.playing, step: r.step >= r.total ? 0 : r.step } : r)),
+          }, replay.playing ? '❚❚' : '▶'),
+          h('input', {
+            type: 'range',
+            min: 0,
+            max: replay.total,
+            value: replay.step,
+            onChange: (e) => setReplay((r) => (r ? { ...r, step: Number(e.target.value), playing: false } : r)),
+            style: { flex: '1 1 auto', minWidth: 150, accentColor: '#7aa2ff' },
+          }),
+          h('span', {
+            style: { fontVariantNumeric: 'tabular-nums', opacity: 0.82, minWidth: 96, textAlign: 'right' },
+          }, `${replay.step} / ${replay.total} 笔`),
+          h('div', {
+            style: { display: 'flex', gap: 2, padding: 2, borderRadius: 8, background: 'rgba(255,255,255,0.08)' },
+          },
+            [1, 2, 4].map((s) => h('button', {
+              key: s,
+              type: 'button',
+              style: {
+                ...replayBtnStyle,
+                padding: '3px 7px',
+                border: 'none',
+                background: replay.speed === s ? 'rgba(255,255,255,0.22)' : 'transparent',
+              },
+              onClick: () => setReplay((r) => (r ? { ...r, speed: s } : r)),
+            }, `${s}×`))),
+          h('label', {
+            title: '回放时隐藏导入的底图 / 参考图，只看笔画本身',
+            style: {
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              cursor: 'pointer',
+              padding: '4px 9px',
+              borderRadius: 8,
+              whiteSpace: 'nowrap',
+              background: replay.hideBase ? 'rgba(122,162,255,0.30)' : 'rgba(255,255,255,0.08)',
+            },
+          },
+            h('input', {
+              type: 'checkbox',
+              checked: replay.hideBase,
+              onChange: (e) => setReplay((r) => (r ? { ...r, hideBase: e.target.checked } : r)),
+              style: { margin: 0, accentColor: '#7aa2ff' },
+            }),
+            '隐藏底图'),
+          h('button', {
+            type: 'button',
+            title: '退出回放',
+            style: { ...replayBtnStyle, border: 'none', background: 'transparent', opacity: 0.72 },
+            onClick: closeReplay,
+          }, '✕'),
+        )
+        : null;
 
       const btn = {
         padding: '3px 9px',
@@ -3355,7 +3718,7 @@ window.__ModuleLoader__.load({
           type: 'button',
           style: btn,
           disabled: playing || meta.strokes === 0,
-          onClick: replay,
+          onClick: startReplay,
         }, `▶ ${t('replay')}`),
         h('button', { type: 'button', style: btn, disabled: playing, onClick: () => onOp('clear') }, t('clear')),
       );
@@ -3604,6 +3967,7 @@ window.__ModuleLoader__.load({
       const TOOLS = [
         { id: 'brush', label: t('toolBrush'), glyph: '✎' },
         { id: 'eraser', label: t('toolEraser'), glyph: '⌫' },
+        { id: 'picker', label: '吸管', glyph: '⌖' },
         { id: 'line', label: t('toolLine'), glyph: '╱' },
         { id: 'rect', label: t('toolRect'), glyph: '▭' },
         { id: 'ellipse', label: t('toolEllipse'), glyph: '◯' },
@@ -4012,6 +4376,7 @@ window.__ModuleLoader__.load({
             color: 'var(--dsw-alias-label-primary, inherit)',
           },
         },
+          replayBar,
           // A1：画板
           h('div', {
             style: {
@@ -4197,10 +4562,39 @@ window.__ModuleLoader__.load({
                   type: 'button',
                   style: { ...pill, opacity: (playing || meta.strokes === 0) ? 0.55 : 1 },
                   disabled: playing || meta.strokes === 0,
-                  onClick: replay,
+                  onClick: startReplay,
                 }, `▶ ${t('replay')}`),
                 h('button', { type: 'button', style: { ...pill, opacity: playing ? 0.55 : 1 }, disabled: playing, onClick: () => onOp('clear') }, `⌫ ${t('clear')}`),
               ),
+              // 文件两件事：存成 PNG、开一张新画布。画画的人最先找的就是这两个。
+              h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginBottom: 6 } },
+                h('button', {
+                  type: 'button',
+                  style: { ...pill, justifyContent: 'flex-start' },
+                  title: '导出当前整幅为 PNG（Ctrl+S）',
+                  onClick: () => exportPng({ name: '画界' }),
+                }, '⇩ 导出 PNG'),
+                h('button', {
+                  type: 'button',
+                  style: { ...pill, justifyContent: 'flex-start' },
+                  title: '新建一张空白画布',
+                  onClick: newCanvas,
+                }, '＋ 新建画布'),
+              ),
+              busyNote
+                ? h('div', {
+                  style: {
+                    marginBottom: 6,
+                    padding: '5px 8px',
+                    borderRadius: 6,
+                    fontSize: 11,
+                    lineHeight: 1.4,
+                    wordBreak: 'break-all',
+                    background: 'var(--dsw-alias-fill-secondary, rgba(127,127,127,0.10))',
+                    color: 'var(--dsw-alias-label-secondary, inherit)',
+                  },
+                }, busyNote)
+                : null,
               h('button', {
                 type: 'button',
                 style: { ...pill, width: '100%', justifyContent: 'flex-start', padding: '7px 10px', marginTop: 2 },

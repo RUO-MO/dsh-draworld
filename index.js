@@ -2935,6 +2935,30 @@ export function apply(ctx, config = {}) {
             return;
           }
           // 把最近一次渲染另存到保存目录（可以要透明底那份）
+          // 存图：前端把当前文档渲染成 PNG dataURL 传过来，直接落盘。
+          // 和 /export 的区别是不依赖 preview.png（那张要等前端回传一帧，时序上会落后一拍）。
+          if (route === "/save-image" && req.method === "POST") {
+            try {
+              const body = JSON.parse((await readBody(req)) || "{}");
+              const m = /^data:image\/(?:png|jpeg);base64,(.+)$/.exec(String(body.dataUrl || ""));
+              if (!m) {
+                json(res, 400, { ok: false, error: "需要 PNG 的 dataURL（data:image/png;base64,...）" });
+                return;
+              }
+              const now = new Date();
+              const pad = (n) => String(n).padStart(2, "0");
+              const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+              const saveDir = body.dir ? path.resolve(String(body.dir)) : paths.saveDir();
+              mkdirSync(saveDir, { recursive: true });
+              const stem = String(body.name || "画界").replace(/[\\/:*?"<>|\r\n]/g, "").trim().slice(0, 60) || "画界";
+              const file = path.join(saveDir, body.overwrite === true ? `${stem}.png` : `${stem}-${stamp}.png`);
+              writeFileSync(file, Buffer.from(m[1], "base64"));
+              json(res, 200, { ok: true, path: file, saveDir });
+            } catch (err) {
+              json(res, 400, { ok: false, error: String((err && err.message) || err) });
+            }
+            return;
+          }
           if (route === "/export" && req.method === "POST") {
             try {
               let transparent = false;

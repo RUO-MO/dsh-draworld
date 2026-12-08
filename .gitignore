@@ -7,3 +7,10 @@ tools/.smoke-canvas/
 tools/lab-*
 tools/.migrate-canvas/
 tools/layer-preview.png
+
+desktop/.appdata/
+desktop/browser-profile/
+desktop/.edgeprofile*/
+desktop/.*.png
+desktop/.*.log
+desktop/.data-test/

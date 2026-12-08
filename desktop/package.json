@@ -1,0 +1,15 @@
+{
+  "name": "xianra-draworld-desktop",
+  "private": true,
+  "version": "0.5.0",
+  "description": "画界 桌面版：把 dsh-draworld 的整页画布装进一个独立窗口（node 后端 + Edge/Chrome 应用模式）",
+  "type": "module",
+  "main": "launch.mjs",
+  "scripts": {
+    "start": "node launch.mjs",
+    "start:headless": "node launch.mjs --no-window"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
