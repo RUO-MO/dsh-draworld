@@ -77,7 +77,7 @@ node desktop/launch.mjs --no-window   # 只起后端，自己拿浏览器打开
 要装的话先把 Node 20+ 装好，其余零依赖（React 已内置在 `desktop/vendor/`）。
 
 - 数据在 `%APPDATA%\XenraDraworld`（`doc.json` + `images/` + `exports/`），可用 `XENRA_DRAWORLD_DIR` 改。
-- 关掉窗口，后端跟着退；再开一次会复用仍在跑的那个实例，不会两份数据打架。
+- 关掉窗口，后端跟着退；再开一次会复用仍在跑的那个实例，不会两份数据打架。`n- 窗口启动后立刻退出（Edge 被强杀/断电后 profile 里会留坏锁）时，会自动把 `browser-profile` 备份改名、用干净目录再开一次，不用手动删目录。
 - 窗口尺寸按主屏物理分辨率取 94%，不写死 1600×1000（150% 缩放的屏幕上那个尺寸会把右栏挤掉）。
 - 没走 Electron：本机 `electron.exe` 一进 GUI 层就 `0xC0000005` 崩（`ELECTRON_RUN_AS_NODE=1` 下正常），
   所以切成 chromium 应用模式；`desktop/main.mjs`、`preload.mjs` 是 Electron 那版，留着但当前不用。

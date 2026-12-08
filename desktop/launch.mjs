@@ -118,13 +118,13 @@ function screenSize() {
  * 独立 user-data-dir 保证不会并进用户日常浏览器的进程里 ——
  * 否则子进程会立刻退出，窗口却还开着，「关窗即退」就判断不了了。
  */
-function openWindow(origin) {
+function openWindow(origin, profileDir) {
   const exe = findBrowser();
   if (!exe) {
     log("没找到 Edge / Chrome，请手动打开：", origin);
     return null;
   }
-  const profile = path.join(DIR, "browser-profile");
+  const profile = profileDir || path.join(DIR, "browser-profile");
   fs.mkdirSync(profile, { recursive: true });
   let winSize;
   if (args.size) {
@@ -155,12 +155,53 @@ function openWindow(origin) {
   return child;
 }
 
+/**
+ * 开窗口，带一次自愈：Edge 被强杀 / 断电后 `browser-profile` 里会留下坏锁，
+ * 再启动时进程秒退、窗口根本不出来（表现就是"双击没反应"）。
+ * 发现启动后很快退出，就把 profile 改名备份，用干净的目录再试一次。
+ */
+function openWindowWithHeal(origin, onExit) {
+  const profile = path.join(DIR, "browser-profile");
+  const first = openWindow(origin, profile);
+  if (!first) return null;
+  const startedAt = Date.now();
+  let healed = false;
+  first.on("exit", (code) => {
+    if (healed) return;
+    if (Date.now() - startedAt > 1500) {
+      healed = true;
+      if (onExit) onExit();
+      return;
+    }
+    healed = true;
+    const bak = `${profile}.bak-${Date.now()}`;
+    log("窗口启动就退出（code", code, "），重建 profile 后重试，旧目录备份到：", bak);
+    // Edge 可能还握着文件句柄，改名失败就干脆换个新目录启（旧的原样留着）
+    let nextProfile = profile;
+    try {
+      fs.rmSync(bak, { recursive: true, force: true });
+      fs.renameSync(profile, bak);
+    } catch (e) {
+      nextProfile = `${profile}-${Date.now()}`;
+      log("备份旧 profile 失败（", String(e && e.message), "），改用新目录：", nextProfile);
+    }
+    const second = openWindow(origin, nextProfile);
+    if (second && onExit) second.on("exit", () => onExit());
+  });
+  return first;
+}
+
 const main = async () => {
   const running = await findRunning();
   if (running) {
     log("已有实例在跑，直接开窗口：", running);
-    if (args.window) openWindow(running);
-    else console.log(`ORIGIN=${running}`);
+    if (args.window) {
+      openWindowWithHeal(running, null);
+      // 窗口秒退时要来得及自愈：等一小会儿再退出进程
+      await new Promise((r) => setTimeout(r, 2600));
+    } else {
+      console.log(`ORIGIN=${running}`);
+    }
     return;
   }
 
@@ -189,12 +230,8 @@ const main = async () => {
   };
 
   if (args.window) {
-    const win = openWindow(srv.origin);
-    if (win) {
-      win.on("exit", () => shutdown("窗口已关闭"));
-    } else {
-      log("没有可用浏览器窗口，后端继续跑着，Ctrl+C 退出");
-    }
+    const win = openWindowWithHeal(srv.origin, () => shutdown("窗口已关闭"));
+    if (!win) log("没有可用浏览器窗口，后端继续跑着，Ctrl+C 退出");
   } else {
     log("--no-window：后端保持运行，Ctrl+C 退出");
   }
