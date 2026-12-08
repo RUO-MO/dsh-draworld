@@ -3,7 +3,9 @@
 param(
   [string]$TitleLike = '画界',
   [string]$Out = 'D:\dsh-plugins\dsh-draworld\desktop\.app-window.png',
-  [int]$WaitSeconds = 0
+  [int]$WaitSeconds = 0,
+  # 要截哪个进程的窗口：独立壳是 msedge，DSH 里是 DeepSeek Harness
+  [string]$ProcessName = 'msedge'
 )
 
 Add-Type -AssemblyName System.Drawing
@@ -30,7 +32,7 @@ public class Win32Win {
 $deadline = (Get-Date).AddSeconds([Math]::Max(5, $WaitSeconds))
 $proc = $null
 while ((Get-Date) -lt $deadline) {
-  $proc = Get-Process msedge -ErrorAction SilentlyContinue |
+  $proc = Get-Process $ProcessName -ErrorAction SilentlyContinue |
     Where-Object { $_.MainWindowTitle -like "*$TitleLike*" } |
     Select-Object -First 1
   if ($proc) { break }
@@ -39,7 +41,7 @@ while ((Get-Date) -lt $deadline) {
 
 if (-not $proc) {
   "没找到标题包含「$TitleLike」的窗口"
-  Get-Process msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | ForEach-Object { "候选: $($_.MainWindowTitle)" }
+  Get-Process $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | ForEach-Object { "候选: $($_.MainWindowTitle)" }
   exit 1
 }
 
