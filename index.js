@@ -1225,9 +1225,85 @@ class Document {
     return layer;
   }
 
+  /**
+   * 变换一层的笔迹：矢量变换，不是重新采样。
+   *
+   * 因为画的是点序列而不是像素，移动/缩放/旋转/翻转全都能精确落在乘式上，
+   * 反复变换也不会像"栅格化再变换"那样越来越糊。
+   * 中心默认取这层内容的外框中心——不然"往右挪 10px"会看起来整层飞走。
+   */
+  transformLayer(idRef, opts = {}) {
+    const layer = this.ensureLayer(idRef);
+    if (layer.locked === true) throw new Error(`图层「${layer.name}」被锁定，改不了；先解锁`);
+    const strokes = layer.strokes || [];
+    if (strokes.length === 0) throw new Error(`图层「${layer.name}」还没有笔迹`);
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const s of strokes) {
+      for (const p of s.points || []) {
+        const x = Number(p[0]);
+        const y = Number(p[1]);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    if (!Number.isFinite(minX)) throw new Error("这层没有可用坐标");
+
+    const cx = Array.isArray(opts.pivot) ? Number(opts.pivot[0]) : (minX + maxX) / 2;
+    const cy = Array.isArray(opts.pivot) ? Number(opts.pivot[1]) : (minY + maxY) / 2;
+    const scale = opts.scale === undefined ? 1 : Number(opts.scale);
+    const kx = (Number.isFinite(scale) ? scale : 1) * (opts.flipX === true ? -1 : 1);
+    const ky = (opts.scaleY === undefined ? (Number.isFinite(scale) ? scale : 1) : Number(opts.scaleY)) * (opts.flipY === true ? -1 : 1);
+    const rad = ((Number(opts.rotate) || 0) * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const dx = Number(opts.dx) || 0;
+    const dy = Number(opts.dy) || 0;
+    const r2 = (v) => Math.round(v * 100) / 100;
+    const mapPt = (p) => {
+      const x = Number(p[0]) - cx;
+      const y = Number(p[1]) - cy;
+      const rx = (x * cos - y * sin) * kx;
+      const ry = (x * sin + y * cos) * ky;
+      return [r2(rx + cx + dx), r2(ry + cy + dy)];
+    };
+
+    for (const s of strokes) {
+      s.points = (s.points || []).map((p) => {
+        const q = mapPt(p);
+        return p.length > 2 ? [q[0], q[1], p[2]] : q;
+      });
+      if (Array.isArray(s.holes)) {
+        s.holes = s.holes.map((hole) => hole.map(mapPt));
+      }
+    }
+    this.bump();
+    return {
+      ok: true,
+      layer: { id: layer.id, name: layer.name },
+      strokes: strokes.length,
+      bbox: { x: minX, y: minY, w: maxX - minX, h: maxY - minY },
+      pivot: [r2(cx), r2(cy)],
+    };
+  }
+
+  /** 整份换掉文档（打开工程用）：图片先由调用方落回 images/，这里只管结构。 */
+  replaceDoc(next) {
+    this.doc = migrateDoc(this.hydrate(JSON.parse(JSON.stringify(next))));
+    this.doc.seq = Number(this.doc.seq) || 1;
+    this.bump();
+    this.save();
+    return this.doc;
+  }
+
   /** 设/清选区：rect 或 lasso；不给就是全画布（等于清掉）。 */
-  setSelection(sel) {
-    if (!sel) {
+  setSelection(sel) {    if (!sel) {
       this.doc.selection = null;
       this.bump();
       return null;
@@ -2935,6 +3011,72 @@ export function apply(ctx, config = {}) {
             return;
           }
           // 把最近一次渲染另存到保存目录（可以要透明底那份）
+          // 工程文件：.dwor.json，图片以 base64 内嵌，拷到别的机器也能打开。
+          if (route === "/project" && req.method === "POST") {
+            try {
+              const body = JSON.parse((await readBody(req)) || "{}");
+              if (body.op === "save") {
+                const now = new Date();
+                const pad = (n) => String(n).padStart(2, "0");
+                const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+                const saveDir = body.dir ? path.resolve(String(body.dir)) : paths.saveDir();
+                mkdirSync(saveDir, { recursive: true });
+                const stem = String(body.name || "画界工程").replace(/[\\/:*?"<>|\r\n]/g, "").trim().slice(0, 60) || "画界工程";
+                const file = path.join(saveDir, `${stem}-${stamp}.dwor.json`);
+                const doc = JSON.parse(JSON.stringify(docs.doc));
+                let embedded = 0;
+                for (const layer of doc.layers || []) {
+                  if (!layer.image || !layer.image.file) continue;
+                  const src = path.resolve(dir, String(layer.image.file).replace(/^[/\\]+/, ""));
+                  if (!existsSync(src)) continue;
+                  layer.image.data = `data:image/png;base64,${readFileSync(src).toString("base64")}`;
+                  embedded += 1;
+                }
+                writeFileSync(file, JSON.stringify({ kind: "draworld-project", version: 1, savedAt: now.toISOString(), doc }, null, 1));
+                json(res, 200, { ok: true, path: file, saveDir, layers: (doc.layers || []).length, embedded });
+                return;
+              }
+              if (body.op === "open") {
+                const file = path.resolve(String(body.path || "").trim());
+                if (!file || !existsSync(file)) throw new Error(`找不到工程文件：${file || "(空)"}`);
+                const parsed = JSON.parse(readFileSync(file, "utf8"));
+                const doc = parsed && parsed.doc ? parsed.doc : parsed;
+                if (!doc || (!Array.isArray(doc.layers) && !Array.isArray(doc.strokes))) throw new Error("这不是画界的工程文件");
+                mkdirSync(docs.imagesDir, { recursive: true });
+                for (const layer of doc.layers || []) {
+                  if (!layer.image || !layer.image.data) continue;
+                  const m = /^data:image\/[a-z0-9.+-]+;base64,(.+)$/i.exec(String(layer.image.data));
+                  if (m) {
+                    const buffer = Buffer.from(m[1], "base64");
+                    const info = probeImage(buffer);
+                    const base = path.basename(String(layer.image.file || `${layer.id}.png`));
+                    writeFileSync(path.join(docs.imagesDir, base), buffer);
+                    layer.image.file = `images/${base}`;
+                    if (info) {
+                      layer.image.w = layer.image.w || info.width;
+                      layer.image.h = layer.image.h || info.height;
+                    }
+                  }
+                  delete layer.image.data;
+                }
+                docs.replaceDoc(doc);
+                json(res, 200, {
+                  ok: true,
+                  path: file,
+                  revision: docs.revision,
+                  width: docs.doc.width,
+                  height: docs.doc.height,
+                  layers: (docs.doc.layers || []).length,
+                  strokes: (docs.doc.layers || []).reduce((a, l) => a + (l.strokes || []).length, 0),
+                });
+                return;
+              }
+              json(res, 400, { ok: false, error: "op 只支持 save / open" });
+            } catch (err) {
+              json(res, 400, { ok: false, error: String((err && err.message) || err) });
+            }
+            return;
+          }
           // 存图：前端把当前文档渲染成 PNG dataURL 传过来，直接落盘。
           // 和 /export 的区别是不依赖 preview.png（那张要等前端回传一帧，时序上会落后一拍）。
           if (route === "/save-image" && req.method === "POST") {
@@ -3055,6 +3197,36 @@ export function apply(ctx, config = {}) {
                 result = docs.moveLayer(body.layer || body.id, body.offset);
               } else if (body.op === "layer.remove") {
                 result = docs.removeLayer(body.id);
+              } else if (body.op === "layer.transform") {
+                // 矢量变换：前端「变换」按钮和选区位移都走这条
+                result = docs.transformLayer(body.layer || body.id, {
+                  dx: body.dx,
+                  dy: body.dy,
+                  scale: body.scale,
+                  scaleY: body.scaleY,
+                  rotate: body.rotate,
+                  flipX: body.flipX === true,
+                  flipY: body.flipY === true,
+                  pivot: body.pivot,
+                });
+              } else if (body.op === "select") {
+                // 选区只影响之后落笔（append 里按选区裁点），不毁已有内容
+                if (body.clear === true || (!body.rect && !Array.isArray(body.points))) {
+                  result = docs.setSelection(null);
+                } else if (body.rect && typeof body.rect === "object") {
+                  const W = docs.doc.width;
+                  const H = docs.doc.height;
+                  const x = Math.max(0, Math.min(W - 1, Math.round(Number(body.rect.x) || 0)));
+                  const y = Math.max(0, Math.min(H - 1, Math.round(Number(body.rect.y) || 0)));
+                  const w = Math.max(1, Math.min(W - x, Math.round(Number(body.rect.w) || 0)));
+                  const h = Math.max(1, Math.min(H - y, Math.round(Number(body.rect.h) || 0)));
+                  result = docs.setSelection({ type: "rect", rect: { x, y, w, h } });
+                } else {
+                  const points = body.points
+                    .map((p) => [Math.round(Number(p[0])), Math.round(Number(p[1]))])
+                    .filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1]));
+                  result = points.length >= 3 ? docs.setSelection({ type: "lasso", points }) : docs.setSelection(null);
+                }
               } else if (body.op === "replicate") {
                 // 不经过模型、但写进**当前这块画布**的复刻入口。
                 // 和 CLI 的区别：CLI 起临时目录跑完吐 PNG（离线），这里落到用户眼前的文档里，

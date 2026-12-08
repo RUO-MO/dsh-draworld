@@ -1,6 +1,6 @@
 {
   "name": "@xenra/dsh-draworld",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "画界：一块真画布。既能作为 DeepSeek Harness 插件的左栏画板/右栏标签页，也能用 desktop/ 里的壳独立成桌面应用（带过程回放，可隐藏参考底图）。",
   "type": "module",
   "license": "MIT",

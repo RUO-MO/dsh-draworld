@@ -147,8 +147,11 @@ function openWindow(origin) {
     "--disable-sync",
   ];
   log("窗口：", `${winSize}`, exe);
-  const child = spawn(exe, flags, { detached: false, stdio: "ignore" });
+  // detached + unref：后端已经在跑时 launch 会马上退出，
+  // 不脱钩的话 Edge 会被父进程的作业对象一起带走（表现为"窗口闪一下没了"）
+  const child = spawn(exe, flags, { detached: true, stdio: "ignore" });
   child.on("error", (e) => log("浏览器启动失败：", String(e && e.message)));
+  child.unref();
   return child;
 }
 

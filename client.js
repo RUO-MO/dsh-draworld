@@ -2791,6 +2791,10 @@ window.__ModuleLoader__.load({
        * —— 回放时可以把底图（导入的参考图/图片层）藏掉，只看自己画了什么。
        */
       const [replay, setReplay] = React.useState(null);
+      /** 当前矩形选区（只影响之后落笔，不毁已有内容）。 */
+      const [selInfo, setSelInfo] = React.useState(null);
+      /** 动作结果的一行提示（导出路径、填色面积、工程路径…）。 */
+      const [busyNote, setBusyNote] = React.useState(null);
       /** 宿主查到的版本信息：有新版本时在标题旁边挂一枚提示。 */
       const [updateInfo, setUpdateInfo] = React.useState(null);
       const [applying, setApplying] = React.useState(false);
@@ -3101,6 +3105,9 @@ window.__ModuleLoader__.load({
               revRef.current = body.revision;
               setRevision(body.revision);
               readMeta(body.doc);
+              // 选区是文档状态，刷新/撤销后要跟着回来，虚线框才不会凭空消失
+              const docSel = body.doc && body.doc.selection;
+              setSelInfo(docSel && docSel.type === 'rect' && docSel.rect ? { ...docSel.rect } : null);
               if (!paintAppended(canvasRef.current, prevDoc, body.doc)) {
                 renderDoc(canvasRef.current, body.doc);
               }
@@ -3185,6 +3192,8 @@ window.__ModuleLoader__.load({
       const tempStroke = () => {
         const drag = dragRef.current;
         if (!drag) return null;
+        // 选区只是拉个框，不落笔（框的可视化交给下面的 selectionBox）
+        if (drag.tool === 'select') return null;
         const base = {
           color,
           size,
@@ -3234,6 +3243,16 @@ window.__ModuleLoader__.load({
           }
           return;
         }
+        if (tool === 'fill') {
+          // 油漆桶：让宿主按种子点围区域（拓扑封闭才填得准），回来的多边形直接当填充笔迹。
+          // 有矩形选区时后端会以选区为边界，这是线稿没闭合时唯一能填干净的办法。
+          if (docRef.current) fillAt(p[0], p[1]);
+          return;
+        }
+        if (tool === 'select') {
+          dragRef.current = { mode: 'shape', tool: 'select', start: p, end: p };
+          return;
+        }
         if (tool === 'brush') {
           dragRef.current = { mode: 'free', points: [p] };
         } else {
@@ -3257,6 +3276,27 @@ window.__ModuleLoader__.load({
       };
 
       const finish = async () => {
+        const drag = dragRef.current;
+        if (drag && drag.tool === 'select') {
+          dragRef.current = null;
+          const a = drag.start;
+          const b = drag.end || drag.start;
+          const x = Math.min(a[0], b[0]);
+          const y = Math.min(a[1], b[1]);
+          const w = Math.abs(b[0] - a[0]);
+          const h = Math.abs(b[1] - a[1]);
+          // 框太小当"点一下"处理：清掉选区，回到全幅可画
+          if (w < 4 || h < 4) {
+            await onOp('select', { clear: true });
+            setSelInfo(null);
+          } else {
+            await onOp('select', { rect: { x, y, w, h } });
+            setSelInfo({ x, y, w, h });
+          }
+          const doc = docRef.current;
+          if (doc) renderDoc(canvasRef.current, doc);
+          return;
+        }
         const stroke = tempStroke();
         dragRef.current = null;
         const doc = docRef.current;
@@ -3269,10 +3309,11 @@ window.__ModuleLoader__.load({
           return;
         }
         try {
+          const layerId = await ensurePaintLayer();
           await fetch(`${API}/stroke`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ strokes: [stroke], layer: doc ? doc.activeLayer : undefined }),
+            body: JSON.stringify({ strokes: [stroke], layer: layerId }),
           });
         } catch {
           setError(t('syncFailed'));
@@ -3341,10 +3382,133 @@ window.__ModuleLoader__.load({
       };
 
       /**
+       * 落笔前的保险：图片层（参考图）是不能画的 —— 画上去会被图片盖住，看着像"没反应"。
+       * 活动层是图片层时，自动切到它上面第一层可画的；实在没有就新建一层。
+       */
+      const ensurePaintLayer = async () => {
+        const doc = docRef.current;
+        if (!doc || !Array.isArray(doc.layers) || !doc.layers.length) return undefined;
+        const idx = doc.layers.findIndex((l) => l.id === doc.activeLayer);
+        const cur = idx >= 0 ? doc.layers[idx] : null;
+        if (cur && !cur.image && cur.locked !== true) return cur.id;
+        for (let i = idx + 1; i < doc.layers.length; i += 1) {
+          const l = doc.layers[i];
+          if (!l.image && l.locked !== true) {
+            await onOp('layer.set', { id: l.id, patch: { active: true } });
+            setBusyNote(`参考图不能画，落笔层已切到「${l.name}」`);
+            return l.id;
+          }
+        }
+        await onOp('layer.add', { name: '绘制' });
+        setBusyNote('参考图不能画，已新建「绘制」层');
+        return undefined;
+      };
+
+      /**
+       * 油漆桶。区域的"围"交给后端做（拓扑封闭才填得准），
+       * 回来的多边形直接当一条 fill 笔迹落下去 —— 所以填完还能撤销、能移动。
+       */
+      const fillAt = async (x, y) => {
+        setBusyNote('正在填色…');
+        try {
+          const cur = docRef.current;
+          const sel = cur && cur.selection;
+          // 有矩形选区就以它当边界 —— 这正是 PS 里"选区限制填充"的用法，
+          // 也是线稿没闭合时唯一能填得干净的办法
+          const rect = sel && sel.type === 'rect' ? sel.rect : undefined;
+          const r = await fetch(`${API}/pixel`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              kind: 'fill',
+              params: { x: Math.round(x), y: Math.round(y), color, rect, forceHeadless: true },
+            }),
+          });
+          const j = await r.json();
+          if (!j || !j.ok || !Array.isArray(j.polygons) || j.polygons.length === 0) {
+            setBusyNote(`填不上：${(j && j.error) || '这个点围不出区域'} — 用「选区」拉个框圈住再点`);
+            return;
+          }
+          const strokes = j.polygons.map((p) => ({
+            color: j.color || color,
+            size: 1,
+            opacity: 1,
+            mode: 'fill',
+            points: p.points,
+            holes: p.holes,
+          }));
+          const doc = docRef.current;
+          const layerId = await ensurePaintLayer();
+          await fetch(`${API}/stroke`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ strokes, layer: layerId }),
+          });
+          setBusyNote(`填了 ${Math.round(Number(j.area) || 0)} 像素 · ${j.color || color}`);
+          // 立刻按最新文档重画一次，不用等轮询（中间层不会走 paintAppended 快路径）
+          try {
+            const latest = await fetchDoc();
+            if (latest && latest.ok && latest.doc) {
+              docRef.current = latest.doc;
+              revRef.current = latest.revision;
+              setRevision(latest.revision);
+              renderDoc(canvasRef.current, latest.doc);
+            }
+          } catch { /* 轮询会兜底 */ }
+        } catch {
+          setBusyNote('填色失败');
+        }
+      };
+
+      /** 变换当前层：矢量变换，反复缩放/旋转也不会糊。 */
+      const transformActive = (patch) => {
+        const doc = docRef.current;
+        const id = doc && doc.activeLayer;
+        if (!id) {
+          setBusyNote('先选一个图层');
+          return;
+        }
+        onOp('layer.transform', { layer: id, ...patch });
+      };
+
+      const saveProject = async () => {
+        setBusyNote('正在保存工程…');
+        try {
+          const r = await fetch(`${API}/project`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ op: 'save', name: '画界工程' }),
+          });
+          const j = await r.json();
+          setBusyNote(j && j.ok ? `工程已存：${j.path}` : ((j && j.error) || '保存工程失败'));
+        } catch {
+          setBusyNote('保存工程失败');
+        }
+      };
+
+      const openProject = async () => {
+        const p = window.prompt('打开工程：填 .dwor.json 的完整路径', '');
+        if (!p) return;
+        setBusyNote('正在打开工程…');
+        try {
+          const r = await fetch(`${API}/project`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ op: 'open', path: p.trim() }),
+          });
+          const j = await r.json();
+          setBusyNote(j && j.ok
+            ? `已打开：${j.width}×${j.height}，${j.layers} 层 / ${j.strokes} 笔`
+            : ((j && j.error) || '打开工程失败'));
+        } catch {
+          setBusyNote('打开工程失败');
+        }
+      };
+
+      /**
        * 导出 PNG。按文档尺寸另起一张离屏画，不受当前缩放/平移影响 ——
        * 画布上看到的是"视图"，导出的必须是"整幅"。
        */
-      const [busyNote, setBusyNote] = React.useState(null);
       const exportingRef = React.useRef(false);
       const exportPng = async (opts = {}) => {
         const doc = docRef.current;
@@ -3434,7 +3598,7 @@ window.__ModuleLoader__.load({
             return;
           }
           if (mod || evt.altKey) return;
-          const map = { b: 'brush', e: 'eraser', i: 'picker', l: 'line', r: 'rect', o: 'ellipse' };
+          const map = { b: 'brush', e: 'eraser', i: 'picker', f: 'fill', m: 'select', l: 'line', r: 'rect', o: 'ellipse' };
           if (map[key]) {
             evt.preventDefault();
             setTool(map[key]);
@@ -3852,6 +4016,22 @@ window.__ModuleLoader__.load({
               cursor: playing ? 'progress' : (spaceHeld ? 'grab' : 'crosshair'),
             },
           }),
+          // 选区框：虚线画在文档坐标里，跟着缩放走，一眼能看见"只有这框里能落笔"
+          selInfo
+            ? h('div', {
+              style: {
+                position: 'absolute',
+                left: selInfo.x,
+                top: selInfo.y,
+                width: selInfo.w,
+                height: selInfo.h,
+                border: '1.5px dashed #0a84ff',
+                boxShadow: '0 0 0 1px rgba(255,255,255,0.85) inset, 0 0 0 1px rgba(10,132,255,0.5)',
+                boxSizing: 'border-box',
+                pointerEvents: 'none',
+              },
+            })
+            : null,
         ),
         painting
           ? h('div', {
@@ -3968,6 +4148,8 @@ window.__ModuleLoader__.load({
         { id: 'brush', label: t('toolBrush'), glyph: '✎' },
         { id: 'eraser', label: t('toolEraser'), glyph: '⌫' },
         { id: 'picker', label: '吸管', glyph: '⌖' },
+        { id: 'fill', label: '油漆桶', glyph: '◧' },
+        { id: 'select', label: '选区', glyph: '⬚' },
         { id: 'line', label: t('toolLine'), glyph: '╱' },
         { id: 'rect', label: t('toolRect'), glyph: '▭' },
         { id: 'ellipse', label: t('toolEllipse'), glyph: '◯' },
@@ -4580,6 +4762,52 @@ window.__ModuleLoader__.load({
                   title: '新建一张空白画布',
                   onClick: newCanvas,
                 }, '＋ 新建画布'),
+              ),
+              // 工程文件：能把整幅（图层+笔迹+参考图）存下来再打开，才算一个"软件"
+              h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginBottom: 6 } },
+                h('button', {
+                  type: 'button',
+                  style: { ...pill, justifyContent: 'flex-start' },
+                  title: '把整幅工程（14 层笔迹 + 参考图）存成 .dwor.json',
+                  onClick: saveProject,
+                }, '⤓ 保存工程'),
+                h('button', {
+                  type: 'button',
+                  style: { ...pill, justifyContent: 'flex-start' },
+                  title: '打开一个 .dwor.json 工程',
+                  onClick: openProject,
+                }, '⤒ 打开工程'),
+              ),
+              // 变换：矢量改笔迹坐标，不是拉伸像素，反复用也不会糊
+              h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary, inherit)', marginBottom: 4 } }, '变换当前层'),
+              h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4, marginBottom: 4 } },
+                h('button', { type: 'button', style: pill, title: '左移 20px', onClick: () => transformActive({ dx: -20 }) }, '←'),
+                h('button', { type: 'button', style: pill, title: '右移 20px', onClick: () => transformActive({ dx: 20 }) }, '→'),
+                h('button', { type: 'button', style: pill, title: '上移 20px', onClick: () => transformActive({ dy: -20 }) }, '↑'),
+                h('button', { type: 'button', style: pill, title: '下移 20px', onClick: () => transformActive({ dy: 20 }) }, '↓'),
+                h('button', { type: 'button', style: pill, title: '放大 10%', onClick: () => transformActive({ scale: 1.1 }) }, '＋'),
+                h('button', { type: 'button', style: pill, title: '缩小 10%', onClick: () => transformActive({ scale: 0.9 }) }, '－'),
+                h('button', { type: 'button', style: pill, title: '以 bbox 中心水平翻转', onClick: () => transformActive({ flipX: true }) }, '⇋'),
+                h('button', { type: 'button', style: pill, title: '以 bbox 中心垂直翻转', onClick: () => transformActive({ flipY: true }) }, '⇅'),
+              ),
+              h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4, marginBottom: 6 } },
+                h('button', { type: 'button', style: pill, title: '顺时针旋转 90°', onClick: () => transformActive({ rotate: 90 }) }, '⟳ 旋转 90°'),
+                h('button', { type: 'button', style: pill, title: '逆时针旋转 90°', onClick: () => transformActive({ rotate: -90 }) }, '⟲ 旋转 -90°'),
+              ),
+              // 选区：拉框后只有框里能落笔；再点一下（框太小）就清掉
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, marginBottom: 6 } },
+                h('span', { style: { color: 'var(--dsw-alias-label-tertiary, inherit)' } },
+                  selInfo ? `选区 ${Math.round(selInfo.w)}×${Math.round(selInfo.h)}` : '选区：全幅'),
+                selInfo
+                  ? h('button', {
+                    type: 'button',
+                    style: { ...pill, padding: '2px 8px', fontSize: 11 },
+                    onClick: async () => {
+                      await onOp('select', { clear: true });
+                      setSelInfo(null);
+                    },
+                  }, '清除')
+                  : null,
               ),
               busyNote
                 ? h('div', {
