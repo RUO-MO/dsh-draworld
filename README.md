@@ -2,6 +2,9 @@
 
 **在 DeepSeek Harness 里放一块真正属于你的画布。**
 
+主形态就是 DSH 插件：装进 profile，左栏「画界」整页画板、右栏标签页都从宿主里出。
+`desktop/` 那套独立壳是附带的（不装 DSH 也能画），不影响插件怎么用。
+
 ![release](https://img.shields.io/github/v/release/RUO-MO/dsh-draworld?label=release)
 ![license](https://img.shields.io/badge/install-local%20plugin-blue)
 
@@ -47,6 +50,18 @@ https://github.com/RUO-MO/dsh-draworld
 1. 下载 [最新 Release](https://github.com/RUO-MO/dsh-draworld/releases) 的 zip 解压，或 `git clone https://github.com/RUO-MO/dsh-draworld.git`。
 2. 插件管理里添加这个目录。
 
+**D. 在本机 DSH profile 里直接覆盖安装（改源码时最省事）**
+
+```
+node tools/install-to-dsh.mjs --dry-run   # 先看会动哪些文件
+node tools/install-to-dsh.mjs             # 真装
+```
+
+它做的事和「本地目录安装」等价：自动找到 `DSH_HOME/profiles/<name>/node_modules/@xenra/dsh-draworld`，
+把旧版本改名成 `dsh-draworld.bak-<旧版本>` 留底，再按 `package.json` 的 `files` 白名单写入新版。
+**不动 profile 的 `package.json` 和 `pnpm-lock.yaml`**，所以不会牵连别的插件。
+找不准位置就显式指：`node tools/install-to-dsh.mjs --profile D:\DSH\DSHdata\.dsh\profiles\desktop`。
+
 装完都要**重启 DSH**（宿主代码生效）。只改界面代码时 `Ctrl+R` 刷新页面即可。
 
 > **注意**：在插件管理里「停用再启用」**不会**让宿主代码生效——Node 的 ESM 模块是缓存的，
@@ -61,7 +76,7 @@ https://github.com/RUO-MO/dsh-draworld
 
 ## 界面
 
-### 独立桌面版（不装 DSH 也能画）
+### 可选：独立桌面版（不装 DSH 也能画）
 
 `desktop/` 里是一套不依赖宿主的运行壳：一个小 http 后端（127.0.0.1）把 `index.js` 的
 `/canvas-api` 路由原样跑起来，前端还是同一个 `client.js`，外壳用系统 Edge/Chrome 的

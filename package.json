@@ -1,7 +1,7 @@
 {
   "name": "@xenra/dsh-draworld",
-  "version": "0.5.2",
-  "description": "画界：一块真画布。既能作为 DeepSeek Harness 插件的左栏画板/右栏标签页，也能用 desktop/ 里的壳独立成桌面应用（带过程回放，可隐藏参考底图）。",
+  "version": "0.5.3",
+  "description": "画界：一块真画布。DeepSeek Harness 插件的左栏画板 / 右栏标签页，带绘画过程回放（可隐藏参考底图）；desktop/ 另附一套不装 DSH 也能用的独立壳。",
   "type": "module",
   "license": "MIT",
   "author": "RUO-MO",
@@ -36,6 +36,7 @@
     "./package.json": "./package.json"
   },
   "scripts": {
+    "install:dsh": "node tools/install-to-dsh.mjs",
     "desktop": "node desktop/launch.mjs",
     "desktop:debug": "node desktop/launch.mjs --no-window",
     "version:bump": "node tools/bump-version.mjs",
@@ -52,7 +53,10 @@
     "icon.svg",
     "README.md",
     "LICENSE",
-    "tools/replicate.mjs"
+    "tools/replicate.mjs",
+    "tools/install-to-dsh.mjs",
+    "能力边界.md",
+    "纹理色稿方案.md"
   ],
   "dsh": {
     "bundle": {
